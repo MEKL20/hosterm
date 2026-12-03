@@ -4,7 +4,7 @@
 // Mocks window.__TAURI_INTERNALS__.invoke, loads dist/, asserts DOM behavior.
 import { chromium } from "playwright";
 import { createServer } from "http";
-import { readFileSync, existsSync, readdirSync, writeFileSync } from "fs";
+import { readFileSync, existsSync, readdirSync, writeFileSync, mkdirSync } from "fs";
 import { extname, join } from "path";
 import { homedir, tmpdir } from "os";
 import { execSync } from "child_process";
@@ -16,6 +16,8 @@ import { fileURLToPath } from "url";
 // index.html — the JS/CSS bundles never load and the whole DOM smoke fails.
 // fileURLToPath returns a native path on both platforms.
 const DIST = fileURLToPath(new URL("../dist", import.meta.url));
+const V3_EVIDENCE_DIR = process.env.HOSTERM_V3_EVIDENCE_DIR || "qa-reports/evidence/t_45def4ea/unit-surfaces/canonical-run";
+mkdirSync(V3_EVIDENCE_DIR, { recursive: true });
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 
 // CSP (AC R1, SEC-4): single source of truth = app.security.csp in
@@ -155,8 +157,24 @@ const aiIsLoopback = (endpoint) => {
 // AI-5 §8.1 #8: the mock mirrors the backend's on-disk store (no key field,
 // INV-37) so the key-custody grep is a real file read, not an in-memory string.
 const AI_SETTINGS_FILE = join(tmpdir(), `hosterm-smoke-ai-settings-${process.pid}.json`);
+// Mutable Fleet contract fixtures; never imported by production renderer.
+let fleetFixture = { mode:"pending", requests:[], stops:[], finish:null, listenerCounts:[] };
 const invoke = (cmd, args = {}) => {
   calls.push({ cmd, args });
+  if (cmd === "fleet_start") {
+    fleetFixture.requests.push(structuredClone(args.req));
+    if (fleetFixture.mode === "reject") return Promise.reject("fleet:ssh-missing");
+    const req=args.req;
+    const skipped=fleetFixture.mode === "skipped";
+    const response={run_id:req.run_id,hosts:req.aliases.map(alias=>({alias,eligible:!skipped,status:skipped?"skipped":"queued",reason:skipped?"password host (not supported in v1)":null})),finished:skipped,summary:skipped?{run_id:req.run_id,ok:0,fail:0,timeout:0,skipped:req.aliases.length,elapsed_ms:0,min_exit:null,max_exit:null}:null};
+    if (fleetFixture.mode === "deferred" || fleetFixture.mode === "deferred-malformed") return new Promise(resolve=>{fleetFixture.finish=()=>resolve(fleetFixture.mode === "deferred-malformed" ? {} : response);});
+    if (fleetFixture.mode === "malformed") return Promise.resolve({});
+    return Promise.resolve(response);
+  }
+  if (cmd === "fleet_stop") {
+    fleetFixture.stops.push(args.runId);
+    return fleetFixture.stopFails ? Promise.reject("fixture Stop failed") : Promise.resolve(null);
+  }
   switch (cmd) {
     case "read_ssh_config": {
       // U9: "empty"/"fail" = sidebar narrative states, "hostile" = esc fixture
@@ -466,8 +484,14 @@ page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
 const mockTauri = () => {
   window.__cbMap = {};
   window.__events = {};
-  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
+  window.__eventIds = {};
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: (event, id) => {
+    const cb = window.__eventIds[id];
+    window.__events[event] = (window.__events[event] || []).filter(fn => fn !== cb);
+    delete window.__eventIds[id];
+  } };
   // emit mock Tauri events from tests, e.g. __emitTauri("pty://exit/4242")
+  window.__fleetEventCounts = () => Object.fromEntries(Object.entries(window.__events).filter(([k])=>k.startsWith("fleet://")).map(([k,v])=>[k,v.length]));
   window.__emitTauri = (event, payload) =>
     (window.__events[event] || []).forEach((cb) => cb({ event, id: 0, payload }));
   window.__TAURI_INTERNALS__ = {
@@ -477,13 +501,18 @@ const mockTauri = () => {
       return id;
     },
     invoke: (cmd, args) => {
-      // event listen/unlisten handled in-page so tests can emit via __emitTauri
-      if (cmd === "plugin:event|listen") {
-        (window.__events[args.event] = window.__events[args.event] || []).push(window.__cbMap[args.handler]);
-        return Promise.resolve(1);
-      }
-      if (cmd === "plugin:event|unlisten") return Promise.resolve("");
-      return globalThis.__invokeImpl(cmd, args);
+  if (cmd === "plugin:event|listen") {
+    if (args.event.startsWith("fleet://") && args.event.includes(`fleet://${window.__fleetListenFail}/`)) return Promise.reject("fixture listener unavailable");
+    const id = args.handler;
+    const fn = window.__cbMap[id];
+    window.__eventIds[id] = fn;
+    (window.__events[args.event] = window.__events[args.event] || []).push(fn);
+    window.__mockEventIds ||= {};
+    (window.__mockEventIds[args.event] ||= []).push(id);
+    return Promise.resolve(id);
+  }
+  if (cmd === "plugin:event|unlisten") return Promise.resolve("");
+  return globalThis.__invokeImpl(cmd, args);
     },
   };
 };
@@ -532,13 +561,14 @@ const freshPanel = await page.evaluate(() => ({
   railVisible: document.getElementById("nav-rail").getClientRects().length > 0,
   panelVisible: document.getElementById("section-panel").getClientRects().length > 0,
 }));
-check("v0.15.7: fresh profile boots with the whole sidebar collapsed (rail + panel hidden)",
-  freshPanel.collapsed && !freshPanel.railVisible && !freshPanel.panelVisible, JSON.stringify(freshPanel));
+check("v0.15.7: V3 fresh profile boots expanded with rail and panel",
+  !freshPanel.collapsed && freshPanel.railVisible && freshPanel.panelVisible, JSON.stringify(freshPanel));
 check("v0.15.7: #panel-toggle exists and is visible at the far left of #app",
   await page.locator("#panel-toggle").isVisible());
 await page.locator("#panel-toggle").click();
+await page.locator("#panel-toggle").click();
 await page.waitForTimeout(60);
-check("v0.15.7: #panel-toggle expands rail + panel",
+check("V3: #panel-toggle collapses and expands panel, rail persists",
   await page.evaluate(() => !document.body.classList.contains("panel-collapsed") &&
     document.getElementById("nav-rail").getClientRects().length > 0 &&
     document.getElementById("section-panel").getClientRects().length > 0));
@@ -628,8 +658,8 @@ const winFresh = await winPage.evaluate(() => ({
   railVisible: document.getElementById("nav-rail").getClientRects().length > 0,
   panelVisible: document.getElementById("section-panel").getClientRects().length > 0,
 }));
-check("v0.15.7: winPage (fresh context) boots with rail + panel hidden",
-  winFresh.collapsed && !winFresh.railVisible && !winFresh.panelVisible, JSON.stringify(winFresh));
+check("v0.15.7: winPage (fresh context) boots with rail + panel visible",
+  !winFresh.collapsed && winFresh.railVisible && winFresh.panelVisible, JSON.stringify(winFresh));
 if (winFresh.collapsed) {
   await winPage.locator("#panel-toggle").click();
   await winPage.waitForTimeout(60);
@@ -793,8 +823,8 @@ await page.locator('.rail-item[data-view="host"]').click();
 check("collapse: body class set", await page.evaluate(() => document.body.classList.contains("panel-collapsed")));
 const stored = await page.evaluate(() => localStorage.getItem("hosterm.panel-collapsed"));
 check("collapse: persisted", stored === "1");
-check("collapse: rail + panel both hidden",
-  await page.evaluate(() => document.getElementById("nav-rail").getClientRects().length === 0 &&
+check("V3 collapse: rail visible, panel hidden",
+  await page.evaluate(() => document.getElementById("nav-rail").getClientRects().length > 0 &&
     document.getElementById("section-panel").getClientRects().length === 0));
 await page.locator("#panel-toggle").click();
 check("expand: class removed", await page.evaluate(() => !document.body.classList.contains("panel-collapsed")));
@@ -840,8 +870,8 @@ check("v0.15.7 §9c: #panel-toggle is visible, aria-expanded=true, title=Collaps
 await page.locator("#panel-toggle").click();
 await page.waitForTimeout(250);
 const toggleShut = await panelToggleState();
-check("v0.15.7 §9c: #panel-toggle collapses the sidebar, aria-expanded=false, title=Expand, rail + panel hidden, hamburger restored (3 lines shown, none rotated)",
-  toggleShut.collapsed && !toggleShut.railVisible && !toggleShut.panelVisible &&
+check("v0.15.7 §9c: #panel-toggle collapses the sidebar, aria-expanded=false, title=Expand, rail visible + panel hidden, hamburger restored (3 lines shown, none rotated)",
+  toggleShut.collapsed && toggleShut.railVisible && !toggleShut.panelVisible &&
   toggleShut.expanded === "false" &&
   toggleShut.title === "Expand sidebar" &&
   toggleShut.lines === 3 && toggleShut.hiddenLines === 0 && toggleShut.rotatedLines === 0,
@@ -1052,9 +1082,20 @@ const w1 = await splitPanel.locator(".term-host").first().evaluate((el) => el.ge
 const w2 = await splitPanel.locator(".term-host").nth(1).evaluate((el) => el.getBoundingClientRect().width);
 check("split panes side-by-side ~50/50", Math.abs(w1 - w2) < 30, `w1=${Math.round(w1)} w2=${Math.round(w2)}`);
 
+check("U4: split panes keep actual target/source labels", JSON.stringify(await splitPanel.locator(".term-pane-label").allTextContents()) === JSON.stringify(["db-core","prod-web"]));
+await page.evaluate(() => window.__emitTauri("pty://output/4242", ""));
+check("F1: labels survive PTY banner removal", await splitPanel.locator(".term-banner").count() === 0 && await splitPanel.locator(".term-pane-label").count() === 2);
+for (const [width,height] of [[1440,900],[1100,720],[760,480]]) {
+  await page.setViewportSize({width,height});
+  await splitPanel.locator(".term-side").nth(1).locator("textarea").focus();
+  const mapping = await splitPanel.locator(".term-side").evaluateAll(sides => sides.map(s => {const label=s.querySelector(".term-pane-label"),r=label.getBoundingClientRect();return {name:label.textContent,title:label.title,accessible:s.getAttribute("aria-label"),focused:s.classList.contains("focused"),fits:r.width>0 && r.right<=innerWidth && r.bottom<=innerHeight,rows:s.querySelector(".xterm-screen").getBoundingClientRect().height};}));
+  check(`F1 ${width}: keyboard focus and labels map to panes after resize`,mapping[0].name==="db-core" && mapping[1].name==="prod-web" && mapping[1].focused && !mapping[0].focused && mapping.every(s=>s.name===s.title && s.name===s.accessible && s.fits && s.rows>0),JSON.stringify(mapping));
+  await page.screenshot({path:`${V3_EVIDENCE_DIR}/split-labels-${width}.png`,omitBackground:false});
+}
+await page.setViewportSize({width:1440,height:900});
 // ---- U4: terminal well + divider split + status bar (EPIC-TSD §U4, redesign §4.3) ----
 const wellBg = await splitPanel.locator(".term-host").first().evaluate((el) => getComputedStyle(el).backgroundColor);
-check("U4: term-host well bg --term #14100d (Dusk)", wellBg === "rgb(20, 16, 13)", wellBg);
+check("U4: term-host well bg --term #0a0a0a (Dusk)", wellBg === "rgb(10, 10, 10)", wellBg);
 const divBox = await splitPanel.locator(".term-divider").boundingBox();
 check("U4: split divider is 4px", !!divBox && Math.round(divBox.width) === 4, `w=${divBox && Math.round(divBox.width)}`);
 const divGeo = await splitPanel.locator(".term-split").evaluate((el) => {
@@ -1110,9 +1151,9 @@ const sb = await page.evaluate(() => {
   return { h: el.offsetHeight, vis: !!el.offsetParent, left: document.getElementById("sb-left").textContent, ver: document.getElementById("sb-ver").textContent };
 });
 check("U4: status bar always visible, 24px", sb.vis && sb.h === 24, `h=${sb.h} vis=${sb.vis}`);
-// U-D2 FR-SH8: left = "host · user@ip:port · connected" (mono 11px bar)
-check("U-D2 FR-SH8: status bar left = host · user@ip:port · connected",
-  sb.left === "db-core · admin@203.0.113.20 · connected", sb.left);
+// The backend PTY spawn completed; this is not an SSH authentication check.
+check("U-D2 FR-SH8: status bar identifies active PTY without claiming SSH connectivity",
+  sb.left === "db-core · admin@203.0.113.20 · PTY active", sb.left);
 check("U4: status bar shows app version", /^v\d+\.\d+\.\d+$/.test(sb.ver), sb.ver);
 // U-D2 FR-SH8: live-session count now lives in #sb-live ("N live"), not #sb-left
 const liveN = async () => Number(((await page.locator("#sb-live").textContent()).match(/(\d+) live/) || [])[1]);
@@ -1137,6 +1178,7 @@ const focBack = await splitPanel.evaluate((el) =>
   [...el.querySelectorAll(".term-side")].findIndex((s) => s.classList.contains("focused")));
 check("U4: activateTab restores split focus to first side",
   preReactivate === 1 && focBack === 0, `pre=${preReactivate} post=${focBack}`);
+check("F1: tab reopen preserves pane label mapping and primary focus",focBack===0 && JSON.stringify(await splitPanel.locator(".term-pane-label").allTextContents())===JSON.stringify(["db-core","prod-web"]));
 // AC4: legacy float layout gone — split is flex + divider now
 const cssU4 = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
 check("U4: legacy 'float: left' split layout removed (grep 0)", !/float:\s*left/i.test(cssU4));
@@ -1152,10 +1194,10 @@ const themeTermSwap = await page.evaluate(() => {
   const restored = { ...window.__hostermTheme };
   return { before, light, restored };
 });
-check("THEME v1: preset swap repaints live split terminals (termBg #14100d -> #faf7f0 -> dusk)",
-  themeTermSwap.before.preset === "dusk" && themeTermSwap.before.termBg === "#14100d" &&
+check("THEME v1: preset swap repaints live split terminals (termBg #0a0a0a -> #faf7f0 -> dusk)",
+  themeTermSwap.before.preset === "dusk" && themeTermSwap.before.termBg === "#0a0a0a" &&
   themeTermSwap.light.preset === "light" && themeTermSwap.light.termBg === "#faf7f0" &&
-  themeTermSwap.restored.preset === "dusk" && themeTermSwap.restored.termBg === "#14100d",
+  themeTermSwap.restored.preset === "dusk" && themeTermSwap.restored.termBg === "#0a0a0a",
   JSON.stringify(themeTermSwap));
 
 
@@ -1353,9 +1395,9 @@ await page.waitForTimeout(400);
 // 9j. U-D1 Dusk token swap (EPIC-TSD §U-D1, SDD §13.3; supersedes Arus U1)
 // token source of truth = proto-a-dusk.html :root, byte-exact.
 const DUSK_ROOT = {
-  "--bg": "#191512", "--sidebar": "#1d1814", "--surface": "#221c17",
-  "--raised": "#2a231c", "--term": "#14100d", "--border": "#332a21",
-  "--text": "#f2e9dc", "--dim": "#b9aa95", "--faint": "#93836f",
+  "--bg": "#0d0d0d", "--sidebar": "#141414", "--surface": "#1a1a1a",
+  "--raised": "#1a1a1a", "--term": "#0a0a0a", "--border": "#262626",
+  "--text": "#f2f2f2", "--dim": "#8a8a8a", "--faint": "#8a8a8a",
   "--accent": "#e2a35c", "--accent-ink": "#241404",
   "--live": "#9dc489", "--danger": "#e07856",
 };
@@ -1365,8 +1407,8 @@ const rootTokens = await page.evaluate((keys) => {
   for (const k of keys) out[k] = cs.getPropertyValue(k).trim();
   return out;
 }, Object.keys(DUSK_ROOT));
-// (a) --bg == #191512 (Dusk)
-check("U-D1: --bg == #191512 (Dusk)", rootTokens["--bg"] === DUSK_ROOT["--bg"], rootTokens["--bg"]);
+// (a) --bg == #0d0d0d (Dusk)
+check("U-D1: --bg == #0d0d0d (Dusk)", rootTokens["--bg"] === DUSK_ROOT["--bg"], rootTokens["--bg"]);
 // (b) --accent == #e2a35c (Dusk honey amber)
 check("U-D1: --accent == #e2a35c (Dusk)", rootTokens["--accent"] === DUSK_ROOT["--accent"], rootTokens["--accent"]);
 // all 16 Dusk tokens exposed verbatim in :root (SDD §13.3)
@@ -1405,7 +1447,7 @@ const shadowSelectors = await page.evaluate(() => {
 });
 check("U-D1: Abyss glow box-shadow fully removed", shadowSelectors.glow.length === 0, shadowSelectors.glow.join(", "));
 // --shadow-drawer only lands on floating surfaces; no sidebar/tab/row carries it.
-const elevationOk = shadowSelectors.elevation.every((s) => /modal-box|\.settings\b|\.drawer\b|\.signin-popover\b|\.toast\b/.test(s));
+const elevationOk = shadowSelectors.elevation.every((s) => /modal-box|\.settings\b|\.drawer\b|\.signin-popover\b|#shell-tools|\.toast\b/.test(s));
 check("U-D1/U-D6: elevation only on drawer/modal/popover boxes", elevationOk && shadowSelectors.elevation.length > 0,
   shadowSelectors.elevation.join(", "));
 // AC4 letter: inactive tab + plain button carry no box-shadow (no glow at idle/hover)
@@ -1422,9 +1464,9 @@ check("no glow on inactive tab / plain button", noShadow.tab === "none" && noSha
 //     than carrying inline hex literals, so assert the JSON holds byte-exact Dusk.
 const paletteSrc = readFileSync(new URL("../src/theme-palettes.json", import.meta.url), "utf8");
 const duskTerm = JSON.parse(paletteSrc).dusk.terminal;
-const noAbyss = !/#020203|#00d992|#818cf8|#2fd6a1|#f2f2f2|#80d280|#ffdd80|#fd9c9f/.test(mainSrc + "\n" + paletteSrc);
+const noAbyss = !/#020203|#00d992|#818cf8|#2fd6a1|#80d280|#ffdd80|#fd9c9f/.test(mainSrc + "\n" + paletteSrc); // #f2f2f2 is accepted v3 text, not an Abyss-only marker.
 const duskSsot = /theme-palettes\.json/.test(mainSrc) && /THEME_TERMINAL/.test(mainSrc) &&
-  duskTerm.background === "#14100d" && duskTerm.cursor === "#e2a35c";
+  duskTerm.background === "#0a0a0a" && duskTerm.cursor === "#e2a35c";
 check("U-D1: xterm/CM palette = Dusk from SSOT JSON (no Abyss hex)", noAbyss && duskSsot);
 
 // ---- U3 tab bar Arus (EPIC-TSD §U3): kind color, dead+reconnect, scroll, menu, Ctrl+W, drop-zone ----
@@ -1446,7 +1488,7 @@ check("U3: SFTP tab icon is --accent (Dusk)", sftpIco === "rgb(226, 163, 92)", s
 await page.locator(".host-item", { hasText: "prod-web" }).first().locator(".h-name").click();
 await page.waitForTimeout(400);
 const termIco = await page.locator(".tab.active .t-ico").evaluate((el) => getComputedStyle(el).color);
-check("U3: active terminal icon is --text (Dusk)", termIco === "rgb(242, 233, 220)", termIco);
+check("U3: active terminal icon is --text (Dusk)", termIco === "rgb(242, 242, 242)", termIco);
 // AC3 dead tab: mock PTY exit -> ✕ --danger + exact title; click respawns
 const spawnsU3 = calls.filter((c) => c.cmd === "pty_spawn").length;
 await page.evaluate(() => window.__emitTauri("pty://exit/4242"));
@@ -1529,8 +1571,8 @@ check("U3: Ctrl+Shift+W closes all but active", (await page.locator(".tab").coun
 const u3src = mainSrc;
 check("U3: no draggable attribute (grep = 0)", !/draggable/i.test(u3src) &&
   (await page.evaluate(() => document.querySelectorAll("[draggable]").length)) === 0);
-check("U3: drop-zone rests --border (Dusk)",
-  (await page.locator("#tab-split-zone").evaluate((el) => getComputedStyle(el).color)) === "rgb(51, 42, 33)");
+check("U3: drop-zone rests --dim for readable label (Dusk)",
+  (await page.locator("#tab-split-zone").evaluate((el) => getComputedStyle(el).color)) === "rgb(138, 138, 138)");
 await page.locator(".host-item", { hasText: "prod-web" }).first().locator(".h-name").click();
 await page.waitForTimeout(300);
 const dzBox = await page.locator(".tab", { hasText: "prod-web" }).first().boundingBox();
@@ -1691,7 +1733,7 @@ const stripLayout = await page.evaluate(() => {
 check("U5: strip caps 3 rows + scroll", stripLayout.maxH === "64px", JSON.stringify(stripLayout));
 check("U5: static hint 11px --muted names click/drag paths",
   stripLayout.hint === "Pilih file → klik pane tujuan / drag manual mouse — HTML5 DnD tidak dipakai" &&
-  stripLayout.fs === "11px" && stripLayout.c === "rgb(185, 170, 149)", `${stripLayout.fs}/${stripLayout.c}`);
+  stripLayout.fs === "11px" && stripLayout.c === "rgb(138, 138, 138)", `${stripLayout.fs}/${stripLayout.c}`);
 // close tabs — sftp window-mouseup signal must abort (U4 registry invariant)
 for (let i = 0; i < 6 && (await page.locator(".tab").count()) > 0; i++) {
   if (await page.locator("#dialog").isVisible().catch(() => false)) {
@@ -2137,7 +2179,7 @@ check("U9: shipped skeleton class is .skel (no .skel-row) + no @font-face",
 // ===== U-D2 Dusk shell re-skin geometry + motion (SDD §13.3 / FR-SH1..8) =====
 // (1) sidebar 248px
 const sbW = await page.locator("#section-panel").evaluate((el) => el.getBoundingClientRect().width);
-check("U-D2 §13.3: sidebar is 248px wide", Math.round(sbW) === 248, `w=${sbW}`);
+check("U-D2 §13.3: fresh section panel is 202px wide", Math.round(sbW) === 202, `w=${sbW}`);
 // (2) tab bar 42px tall + tab 32px tall (open one terminal tab to measure)
 // U-D2 scope correction: the shell field is display-only ("shell" literal).
 // Anti-regression: opening a terminal must never read remote files — count
@@ -2154,7 +2196,7 @@ const tabGeo = await page.evaluate(() => {
   const tab = document.querySelector(".tab");
   return { bar: bar.offsetHeight, tab: tab ? tab.offsetHeight : 0 };
 });
-check("U-D2 §13.3: tab bar 42px, tab 32px", tabGeo.bar === 42 && tabGeo.tab === 32, JSON.stringify(tabGeo));
+check("U-D2 §13.3: tab bar 40px, tab 32px", tabGeo.bar === 40 && tabGeo.tab === 32, JSON.stringify(tabGeo));
 // (3) active tab underline = --accent 2px (honey amber #e2a35c)
 const tabUnderline = await page.evaluate(() => {
   const t = document.querySelector(".tab.active");
@@ -2162,8 +2204,8 @@ const tabUnderline = await page.evaluate(() => {
   const cs = getComputedStyle(t);
   return { w: cs.borderBottomWidth, c: cs.borderBottomColor };
 });
-check("U-D2 FR-SH5: active tab underline 2px --accent",
-  tabUnderline && tabUnderline.w === "2px" && tabUnderline.c === "rgb(226, 163, 92)", JSON.stringify(tabUnderline));
+check("U-D2 FR-SH5: active tab underline 2px --selection",
+  tabUnderline && tabUnderline.w === "2px" && tabUnderline.c === "rgb(92, 157, 255)", JSON.stringify(tabUnderline));
 // (4) status bar is mono, 11px (FR-SH8)
 const sbFont = await page.evaluate(() => {
   const cs = getComputedStyle(document.getElementById("status-bar"));
@@ -2252,9 +2294,9 @@ const settingsMeta = await page.evaluate(() => {
     inert: document.getElementById("app").hasAttribute("inert"),
   };
 });
-check("U-D4 FR-SET1: in-app modal + exact scrim + 900x620 geometry",
+check("U-D4 FR-SET1: in-app modal + neutral V3 scrim + 900x620 geometry",
   settingsMeta.open && settingsMeta.role === "dialog" && settingsMeta.modal === "true" &&
-  settingsMeta.scrim === "rgba(12, 9, 6, 0.55)" && settingsMeta.width === 900 && settingsMeta.height === 620 && settingsMeta.inert,
+  settingsMeta.scrim === "rgba(0, 0, 0, 0.55)" && settingsMeta.width === 900 && settingsMeta.height === 620 && settingsMeta.inert,
   JSON.stringify(settingsMeta));
 
 const navState = await page.evaluate(() => ({
@@ -3059,7 +3101,7 @@ check("FE-FIX §2.2: signed-in identity row — initials avatar + name focal poi
   JSON.stringify(identity));
 check("FE-FIX §2.2/ADR-8: hostile email renders inert text (0 child nodes) in --dim, name in --text",
   identity.sub === 'ada+<img src=x onerror=alert(1)>@example.com' && identity.subKids === 0 &&
-  identity.subColor === "rgb(185, 170, 149)" && identity.titleColor === "rgb(242, 233, 220)",
+  identity.subColor === "rgb(138, 138, 138)" && identity.titleColor === "rgb(242, 242, 242)",
   JSON.stringify(identity));
 check("FE-FIX NFR-3: opening the signed-in popover fires no remote image request",
   !requestLog.slice(reqBeforeIdentity).some((u) => u.includes("googleusercontent") || /\.(png|jpg|jpeg|webp|gif)(\?|$)/i.test(u)),
@@ -3826,6 +3868,15 @@ check("U-D7 INV-25: Run once is primary; permission-widening Always allow is sec
   !netMeta.classes[1].split(/\s+/).includes("btn-primary") &&
   netMeta.classes[2].split(/\s+/).includes("btn-ghost") && netMeta.classes[2].split(/\s+/).includes("approval-reject"),
   JSON.stringify(netMeta.classes));
+const approvalViewport = page.viewportSize();
+for (const [width,height] of [[1440,900],[1100,720],[760,480]]) {
+  await page.setViewportSize({width,height});
+  await netdataCard.scrollIntoViewIfNeeded();
+  const paint = await netdataCard.evaluate(el => { const r=el.getBoundingClientRect(); return {right:r.right,x:r.x,background:getComputedStyle(el).backgroundColor,opacity:getComputedStyle(el).opacity,buttons:[...el.querySelectorAll("button")].map(b=>{const r=b.getBoundingClientRect();return {x:r.x,right:r.right};})}; });
+  check(`V3 approval ${width}: opaque proposal and wrapped actions stay inside viewport`,paint.x>=0 && paint.right<=width && paint.opacity==="1" && paint.background==="rgb(26, 26, 26)" && paint.buttons.every(r=>r.x>=0 && r.right<=width),JSON.stringify(paint));
+  await page.screenshot({path:`${V3_EVIDENCE_DIR}/approval-${width}.png`,omitBackground:false});
+}
+await page.setViewportSize(approvalViewport);
 const awaitingMeta = netMeta; // U-D8 (g) INV-25 reads this awaiting-approval card meta
 check("AI-4 INV-38: the card id is client-generated, and no card exists before a real response",
   typeof netMeta.id === "string" && netMeta.id.startsWith("ai-") && !netMeta.id.includes("restart-netdata") &&
@@ -4586,12 +4637,12 @@ const shellGeometry = await page.evaluate(() => {
 // so the rail no longer starts at x=0 while the sidebar is expanded.
 // v0.17.3: pinned to the TOP row (y=7 = (42-28)/2), not vertically centered —
 // #app is 100vh so a centered toggle floated mid-window.
-check("NAV RAIL: visual order is toggle, 56px rail, contextual panel, workspace; toggle flush against rail (4px gap) and top-aligned",
-  Math.round(shellGeometry.toggleX) === 6 && Math.round(shellGeometry.toggleY) === 7 &&
-  Math.round(shellGeometry.railX) === 38 &&
-  Math.round(shellGeometry.railW) === 56 && Math.round(shellGeometry.panelX) === 94 &&
-  Math.round(shellGeometry.railX - shellGeometry.toggleRight) === 4 &&
-  shellGeometry.mainX > shellGeometry.panelRight,
+check("NAV RAIL: V3 rail48 contains toggle, contextual panel precedes workspace without divider width",
+  Math.round(shellGeometry.toggleX) === 10 && Math.round(shellGeometry.toggleY) === 6 &&
+  Math.round(shellGeometry.railX) === 0 &&
+  Math.round(shellGeometry.railW) === 48 && Math.round(shellGeometry.panelX) === 48 &&
+  Math.round(shellGeometry.toggleRight) <= 48 &&
+  Math.abs(shellGeometry.mainX - shellGeometry.panelRight) <= 1,
   JSON.stringify(shellGeometry));
 check("NAV RAIL: Hosts-only controls are rendered on Hosts",
   await page.evaluate(() => ["btn-add", "btn-raw", "btn-local", "btn-reload"].every((id) => document.getElementById(id).getClientRects().length > 0)));
@@ -4904,7 +4955,7 @@ check("NAV RAIL: Ctrl+K focuses search on Hosts", await page.evaluate(() => docu
 
 // -- v0.14.6 (3) SIDEBAR TOGGLE VIA RAIL MENU --
 // We are on Hosts with the sidebar expanded. Clicking the ALREADY-ACTIVE Hosts
-// rail item collapses the whole sidebar; the rail is then hidden, so the
+// rail item collapses panel, retains rail; the rail is then hidden, so the
 // far-left #panel-toggle is the way back. aria-expanded on the rail items stays
 // in sync and the collapsed state persists.
 const railToggleStart = await page.evaluate(() => ({
@@ -4923,9 +4974,9 @@ const railCollapse = await page.evaluate(() => ({
   railVisible: document.getElementById("nav-rail").getClientRects().length > 0,
   panelVisible: document.getElementById("section-panel").getClientRects().length > 0,
 }));
-check("v0.14.6 §3: clicking the ACTIVE rail item collapses the whole sidebar, syncs aria-expanded=false, persists",
+check("v0.14.6 §3: clicking the ACTIVE rail item collapses panel, retains rail, syncs aria-expanded=false, persists",
   railCollapse.collapsed && railCollapse.hostExpanded === "false" && railCollapse.persisted === "1" &&
-  !railCollapse.railVisible && !railCollapse.panelVisible,
+  railCollapse.railVisible && !railCollapse.panelVisible,
   JSON.stringify(railCollapse));
 await page.locator("#panel-toggle").click();
 await page.waitForTimeout(60);
@@ -4961,10 +5012,11 @@ await page.waitForTimeout(60);
 const railKeyboard = await page.evaluate(() => ({
   collapsed: document.body.classList.contains("panel-collapsed"),
   railVisible: document.getElementById("nav-rail").getClientRects().length > 0,
+  focusedView: document.activeElement?.getAttribute("data-view"),
   focusId: document.activeElement?.id || null,
 }));
-check("v0.14.6 §3: the active rail item is keyboard operable (Enter collapses, rail hidden, focus → #panel-toggle)",
-  railKeyboard.collapsed && !railKeyboard.railVisible && railKeyboard.focusId === "panel-toggle",
+check("v0.14.6 §3: the active rail item is keyboard operable (Enter collapses panel, rail retains focus)",
+  railKeyboard.collapsed && railKeyboard.railVisible && railKeyboard.focusedView === "keys",
   JSON.stringify(railKeyboard));
 // Restore to Hosts expanded for the downstream Ansible checks.
 await page.locator("#panel-toggle").click(); // expand (collapsed by Enter)
@@ -5207,8 +5259,8 @@ const narrowShell = await page.evaluate(() => ({
   panelVisible: document.getElementById("section-panel").getClientRects().length > 0,
   overflow: document.documentElement.scrollWidth > window.innerWidth,
 }));
-check("NAV RAIL: 520px breakpoint collapses the whole sidebar without overflow",
-  narrowShell.collapsed && !narrowShell.railVisible && !narrowShell.panelVisible && !narrowShell.overflow,
+check("NAV RAIL: 520px breakpoint collapses panel, retains rail without overflow",
+  narrowShell.collapsed && narrowShell.railVisible && !narrowShell.panelVisible && !narrowShell.overflow,
   JSON.stringify(narrowShell));
 // The account chip lives in the rail, so expand the sidebar before opening it.
 await page.locator("#panel-toggle").click();
@@ -5523,8 +5575,472 @@ await page.waitForFunction(() => document.getElementById("ai-status").textConten
 await page.locator("#settings-close").click();
 await page.waitForFunction(() => document.getElementById("settings-scrim").classList.contains("hidden"));
 
-console.log(results.join("\n"));
+// V3-1: real dist, existing invoke fixtures; fresh isolated browser context.
+const v3 = await browser.newPage({ viewport: { width: 1100, height: 720 } });
+v3.on("pageerror", e => errors.push(String(e)));
+await v3.addInitScript(mockTauri);
+await v3.addInitScript(cspCollector);
+await v3.exposeFunction("__invokeImpl", invoke);
+hostsMode = "empty";
+const v3Settings = JSON.parse(JSON.stringify(storedSettings));
+storedSettings = { ...storedSettings, theme: "dusk", accent: "#e2a35c" };
+const v3Writes = calls.filter(c => c.cmd === "write_settings").length;
+await v3.goto("http://localhost:4199/");
+await v3.locator("#workspace-empty").waitFor({ state: "visible" });
+const v3Geometry = () => v3.evaluate(() => {
+  const rect = id => { const r = document.getElementById(id).getBoundingClientRect(); return { x:r.x, y:r.y, width:r.width, height:r.height, right:r.right, bottom:r.bottom }; };
+  return { toggle:rect("panel-toggle"), rail:rect("nav-rail"), panel:rect("section-panel"), main:rect("main"), collapsed:document.body.classList.contains("panel-collapsed"), overflow:document.documentElement.scrollWidth > innerWidth, width:localStorage.getItem("sb-width"), collapse:localStorage.getItem("hosterm.panel-collapsed") };
+});
+// Nano round-1 finding: no text-bearing element in rail/panel may be truncated
+// (scrollWidth > clientWidth+1) at any supported viewport/section. Locks the
+// 202px-panel footer fix so a future width change cannot reintroduce "Raw…".
+const v3SidebarClips = () => v3.evaluate(() => {
+  const out = [];
+  for (const root of [document.getElementById("nav-rail"), document.getElementById("section-panel")]) {
+    if (!root) continue;
+    for (const el of root.querySelectorAll("*")) {
+      const cs = getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden" || el.getClientRects().length === 0) continue;
+      if (!(el.scrollWidth > el.clientWidth + 1 && el.clientWidth > 0)) continue;
+      const own = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent.trim()).join(" ").trim();
+      if (!own) continue;
+      // Disclosed truncation (e.g. a long user host alias) is allowed only when
+      // the full text is recoverable from title/aria-label on the element or an
+      // ancestor; undisclosed truncation like "Raw…" is a failure.
+      let n = el, disclosed = false;
+      while (n && n !== document.body) {
+        const t = n.getAttribute && [n.getAttribute("title"), n.getAttribute("aria-label")].filter(Boolean).join(" | ");
+        if (t && t.includes(own)) { disclosed = true; break; }
+        n = n.parentElement;
+      }
+      if (!disclosed) out.push({ id: el.id || el.className, text: own.slice(0, 30), clientW: el.clientWidth, scrollW: el.scrollWidth });
+    }
+  }
+  return out;
+});
+const v3Evidence = [];
+for (const [width,height] of [[1440,900],[1100,720],[760,480]]) {
+  await v3.setViewportSize({ width,height });
+  const expanded = await v3Geometry();
+  check(`V3 ${width}: fresh total250, rail48, no overflow or preference writes`, expanded.rail.width === 48 && expanded.panel.width === 202 && expanded.main.x === 250 && !expanded.overflow && expanded.width === null && expanded.collapse === null, JSON.stringify(expanded));
+  await v3.screenshot({ path:`${V3_EVIDENCE_DIR}/empty-${width}.png`, omitBackground:false });
+  await v3.locator("#panel-toggle").click();
+  const collapsed = await v3Geometry();
+  check(`V3 ${width}: collapsed48, toggle delta <=1px x/y`, collapsed.main.x === 48 && collapsed.rail.width === 48 && !collapsed.overflow && Math.abs(expanded.toggle.x-collapsed.toggle.x)<=1 && Math.abs(expanded.toggle.y-collapsed.toggle.y)<=1, JSON.stringify(collapsed));
+  await v3.locator("#rail-tools").focus();
+  const start = calls.length;
+  await v3.keyboard.press("Enter");
+  const pop = await v3.evaluate(() => {
+    const t = document.getElementById("rail-tools").getBoundingClientRect();
+    const p = document.getElementById("shell-tools").getBoundingClientRect();
+    return { trigger:{ x:t.x,y:t.y,right:t.right,bottom:t.bottom }, surface:{ x:p.x,y:p.y,right:p.right,bottom:p.bottom }, focus:document.activeElement.id, opacity:getComputedStyle(document.getElementById("shell-tools")).opacity, fits:p.x>=8 && p.y>=8 && p.right<=innerWidth-8 && p.bottom<=innerHeight-8, xGap:p.x-t.right, yGap:Math.max(0,p.y-t.bottom,t.y-p.bottom) };
+  });
+  check(`V3 ${width}: Tools near trigger both axes, painted and focused`, pop.fits && pop.xGap>=0 && pop.xGap<=12 && pop.yGap<=12 && pop.opacity === "1" && pop.focus === "tool-snippets", JSON.stringify(pop));
+  await v3.keyboard.press("Shift+Tab");
+  check(`V3 ${width}: Tools traps backward Tab`, await v3.locator("#tool-settings").evaluate(el => document.activeElement === el));
+  await v3.keyboard.press("Escape");
+  check(`V3 ${width}: Escape hides Tools and restores visible trigger without execution`, await v3.locator("#shell-tools").isHidden() && await v3.locator("#rail-tools").evaluate(el => document.activeElement===el) && !calls.slice(start).some(c => ["pty_write","fleet_start","ai_chat"].includes(c.cmd)));
+  await v3.screenshot({ path:`${V3_EVIDENCE_DIR}/collapsed-${width}.png`, omitBackground:false });
+  v3Evidence.push({ width,height,expanded,collapsed,pop });
+  await v3.locator("#panel-toggle").click();
+  await v3.evaluate(() => localStorage.removeItem("hosterm.panel-collapsed"));
+}
+for (const flag of [null,"","bogus","1"]) {
+  await v3.evaluate(flag => { localStorage.removeItem("sb-width"); if(flag===null) localStorage.removeItem("hosterm.panel-collapsed"); else localStorage.setItem("hosterm.panel-collapsed",flag); },flag);
+  await v3.reload();
+  await v3.locator("#workspace-empty").waitFor({ state:"visible" });
+  const g=await v3Geometry();
+  check(`V3 collapse preference ${JSON.stringify(flag)} exact, no startup overwrite`,g.collapsed === (flag==="1") && g.collapse === flag && g.rail.width===48,JSON.stringify(g));
+}
+for (const [saved,want] of [["248",248],["248junk",202],["NaN",202],["Infinity",202],[" ",202],["-20",202],["900",352]]) {
+  await v3.evaluate(saved => { localStorage.setItem("sb-width",saved); localStorage.setItem("hosterm.panel-collapsed",""); },saved);
+  await v3.reload();
+  await v3.locator("#workspace-empty").waitFor({ state:"visible" });
+  const g=await v3Geometry();
+  check(`V3 saved width ${JSON.stringify(saved)} parsed/clamped layout-only`,g.panel.width===want && g.width===saved,JSON.stringify(g));
+}
+await v3.setViewportSize({width:1440,height:900});
+await v3.waitForFunction(() => document.getElementById("section-panel").getBoundingClientRect().width === 504);
+check("V3 saved width recovers after window grows without storage rewrite",await v3.evaluate(()=>document.getElementById("section-panel").getBoundingClientRect().width===504 && localStorage.getItem("sb-width")==="900"));
+await v3.evaluate(()=>{localStorage.removeItem("sb-width");localStorage.removeItem("hosterm.panel-collapsed");});
+await v3.reload();
+await v3.locator("#workspace-empty").waitFor({state:"visible"});
+await v3.locator("#empty-add").click();
+check("V3 empty Add host opens existing editor",await v3.locator("#host-modal").isVisible().catch(()=>false) || await v3.locator("#editor-modal").isVisible().catch(()=>false) || await v3.locator("#modal").isVisible());
+await v3.keyboard.press("Escape");
+await v3.locator("#rail-tools").click();
+await v3.locator("#tool-snippets").click();
+check("V3 rail Snippets opens existing drawer",await v3.locator("#snippet-drawer").isVisible());
+await v3.locator("#mode-snippets").click();
+await v3.locator("#rail-tools").click();
+await v3.locator("#tool-ai").click();
+check("V3 rail Assistant opens existing drawer",await v3.locator("#ai-drawer").isVisible());
+await v3.locator("#mode-ai").click();
+await v3.locator("#rail-tools").click();
+await v3.locator("#tool-settings").click();
+check("V3 rail Settings opens painted existing overlay",await v3.locator("#settings-scrim").evaluate(el=>!el.classList.contains("hidden") && getComputedStyle(el).opacity==="1"));
+await v3.locator("#settings-close").click();
+check("V3 startup never auto-saves theme/accent",calls.filter(c=>c.cmd==="write_settings").length===v3Writes);
+hostsMode="normal";
+await v3.reload();
+await v3.locator(".host-item").first().waitFor();
+check("V3 populated config does not show first-run state",await v3.locator("#workspace-empty").isHidden());
+await v3.locator(".host-item .h-name").first().click();
+await v3.locator(".xterm").first().waitFor();
+await v3.waitForFunction(() => document.getElementById("sb-live").textContent === "1 live");
+await v3.evaluate(() => window.__emitTauri("pty://output/4242", "Fixture terminal ready\r\n$ "));
+await v3.waitForFunction(() => !document.querySelector(".term-banner"));
+for (const [width,height] of [[1440,900],[1100,720],[760,480]]) {
+ await v3.setViewportSize({width,height});
+ await v3.waitForTimeout(150);
+ await v3.screenshot({path:`${V3_EVIDENCE_DIR}/terminal-${width}.png`,omitBackground:false});
+ check(`V3 terminal ${width}: no document overflow`,await v3.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+ check(`V3 terminal ${width}: status stays single-line inside bar`,await v3.evaluate(()=>{const bar=document.getElementById("status-bar").getBoundingClientRect();return [...document.querySelectorAll(".sb-right > span")].every(el=>{const r=el.getBoundingClientRect();return r.top>=bar.top && r.bottom<=bar.bottom && r.right<=bar.right && r.height<20;});}));
+ const sidebarClips = await v3SidebarClips();
+ check(`V3 sidebar ${width}: no clipped text in rail/panel (Raw config label intact)`, sidebarClips.length === 0, JSON.stringify(sidebarClips));
+}
+await v3.setViewportSize({width:1100,height:720});
+const sectionClips = [];
+for (const sec of ["keys","ansible"]) {
+  await v3.locator(`.rail-item[data-view="${sec}"]`).click();
+  await v3.waitForTimeout(150);
+  sectionClips.push(...(await v3SidebarClips()).map(c => ({ ...c, section: sec })));
+}
+await v3.locator('.rail-item[data-view="host"]').click();
+check("V3 sidebar keys/ansible/snippets: no clipped text in rail/panel", sectionClips.length === 0, JSON.stringify(sectionClips));
+await v3.evaluate(() => window.__emitTauri("pty://exit/4242"));
+check("V3 exited PTY removes live count", await v3.locator("#sb-live").textContent() === "0 live");
+check("V3 no page errors after shell matrix", errors.length === 0, errors.slice(0,3).join(" | "));
+check("V3 CSP violations remain zero", await v3.evaluate(() => (window.__cspViolations || []).length === 0));
+writeFileSync(`${V3_EVIDENCE_DIR}/geometry.json`,JSON.stringify(v3Evidence,null,2));
+// V3-2: surface geometry and paint use the same real dist and mutable fixtures.
+const surfaceEvidence = [];
+await v3.locator(".host-item .h-sftp").first().click();
+await v3.locator(".panel.active .sftp-list .sftp-row").first().waitFor();
+for (const [width,height] of [[1440,900],[1100,720],[760,480]]) {
+  await v3.setViewportSize({width,height});
+  const files = await v3.evaluate(() => {
+    const panel = document.querySelector(".panel.active");
+    const panes = [...panel.querySelectorAll(".sftp-pane")];
+    return { overflow:document.documentElement.scrollWidth>innerWidth, columns:panel.querySelectorAll(".sftp-columns").length, panes:panes.map(el=>{const r=el.getBoundingClientRect();return {x:r.x,y:r.y,right:r.right,bottom:r.bottom};}), lists:[...panel.querySelectorAll(".loc-list,.sftp-list")].map(el=>({overflow:getComputedStyle(el).overflowY,height:el.clientHeight})), splitColor:getComputedStyle(document.getElementById("tab-split-zone")).color };
+  });
+  check(`V3 surfaces ${width}: two file panes and internal scroll stay inside viewport`, !files.overflow && files.columns===2 && files.panes.length===2 && files.panes.every(r=>r.x>=0 && r.y>=0 && r.right<=width && r.bottom<=height) && files.lists.every(el=>el.overflow==="auto" && el.height>0),JSON.stringify(files));
+  check(`V3 surfaces ${width}: Split drop target label uses readable metadata ink`,files.splitColor==="rgb(138, 138, 138)",JSON.stringify(files));
+  await v3.screenshot({path:`${V3_EVIDENCE_DIR}/sftp-${width}.png`,omitBackground:false});
+  await v3.locator("#rail-tools").click();
+  await v3.locator("#tool-settings").click();
+  await v3.locator('.set-nav[data-section="ai"]').click();
+  const settings = await v3.evaluate(() => {
+    const scrim=document.getElementById("settings-scrim");
+    const modal=document.getElementById("settings-dialog") || scrim.querySelector(".settings");
+    const r=modal.getBoundingClientRect();
+    const content=scrim.querySelector(".settings-content");
+    return {x:r.x,y:r.y,right:r.right,bottom:r.bottom,opacity:getComputedStyle(scrim).opacity,background:getComputedStyle(modal).backgroundColor,overflow:getComputedStyle(content).overflowY,headingSize:getComputedStyle(document.querySelector("#settings-ai .set-h")).fontSize,inert:document.getElementById("app").hasAttribute("inert")};
+  });
+  check(`V3 surfaces ${width}: opaque Settings AI fits viewport and scrolls`,settings.x>=0 && settings.y>=0 && settings.right<=width && settings.bottom<=height && settings.opacity==="1" && settings.background==="rgb(20, 20, 20)" && settings.overflow==="auto" && settings.headingSize==="20px" && settings.inert,JSON.stringify(settings));
+  await v3.screenshot({path:`${V3_EVIDENCE_DIR}/settings-ai-${width}.png`,omitBackground:false});
+  const writes=calls.filter(c=>["write_settings","write_ai_settings"].includes(c.cmd)).length;
+  await v3.locator("#settings-close").focus();
+  await v3.keyboard.press("Shift+Tab");
+  check(`V3 surfaces ${width}: Settings traps backward focus`,await v3.locator("#settings-scrim").evaluate(el=>el.contains(document.activeElement)));
+  await v3.keyboard.press("Escape");
+  check(`V3 surfaces ${width}: Escape removes painted overlay without saving`,await v3.locator("#settings-scrim").isHidden() && calls.filter(c=>["write_settings","write_ai_settings"].includes(c.cmd)).length===writes && await v3.locator("#app").evaluate(el=>!el.hasAttribute("inert")));
+  surfaceEvidence.push({width,height,files,settings});
+}
+check("V3 surfaces SFTP renderer clones static template and assigns host as text",u3src.includes('$("#sftp-panel-template") as HTMLTemplateElement') && u3src.includes('.textContent = `${host} — remote`'));
+check("V3 surfaces no page errors or CSP violations",errors.length===0 && await v3.evaluate(()=>(window.__cspViolations||[]).length===0));
+writeFileSync(`${V3_EVIDENCE_DIR}/surface-geometry.json`,JSON.stringify(surfaceEvidence,null,2));
+await v3.locator("#rail-tools").click();
+await v3.locator("#tool-fleet").click();
+check("F2: setup starts expanded without run context or toggle",await v3.locator(".fleet-setup").isVisible() && await v3.locator(".fleet-run-context").isHidden() && await v3.locator(".fleet-setup-toggle").isHidden());
+const fleetStartBeforeReview = fleetFixture.requests.length;
+check("V3 Fleet opens only by explicit action", await v3.locator(".fleet-panel").count() === 1 && fleetStartBeforeReview === fleetFixture.requests.length);
+check("V3 Fleet paints backend eligibility hint without execution", (await v3.locator(".fleet-picker").innerText()).includes("password host (not supported in v1)"));
+await v3.locator(".fleet-text").fill("printf '<fleet>\\n'\n");
+await v3.locator('.fleet-picker input[value="db-core"]').check();
+await v3.locator(".fleet-start").click();
+const confirmText = await v3.locator("#dialog-msg").textContent();
+check("V3 Fleet confirmation freezes selected alias and raw command", confirmText.includes("db-core") && confirmText.includes("printf '<fleet>\\n'"));
+await v3.locator("#dialog-actions button").filter({ hasText:"Cancel" }).click();
+check("V3 Fleet cancel performs zero start", fleetFixture.requests.length === fleetStartBeforeReview);
+
+async function reopenFleet() {
+  await v3.locator(".tab.kind-fleet .x").click();
+  await v3.locator("#rail-tools").click();
+  await v3.locator("#tool-fleet").click();
+  await v3.locator('.fleet-picker input[value="db-core"]').check();
+  await v3.locator(".fleet-text").fill("printf '<fleet>\\n'\n");
+}
+async function runFleetFixture(mode, eventData, finishDeferred = true) {
+  fleetFixture.mode = mode;
+  fleetFixture.finish = null;
+  const before = fleetFixture.requests.length;
+  await v3.locator(".fleet-start").click();
+  await v3.locator("#dialog-actions button").filter({ hasText:"Run" }).click();
+  await v3.waitForTimeout(30);
+  const req = fleetFixture.requests.at(-1);
+  check(`V3 Fleet ${mode}: one explicit start`, fleetFixture.requests.length === before + 1 && !!req);
+  const listenerCounts = await v3.evaluate(() => window.__fleetEventCounts());
+  check(`V3 Fleet ${mode}: all listeners registered before start response`, !!req && ["output","host","summary"].every(topic => listenerCounts[`fleet://${topic}/${req.run_id}`] === 1) || mode === "skipped");
+  if (req && eventData) {
+    const event = (topic, payload) => v3.evaluate(({topic,payload}) => window.__emitTauri(topic,payload), { topic:`fleet://${topic}/${req.run_id}`, payload });
+    for (const [topic,payload] of eventData(req.run_id)) await event(topic,payload);
+  }
+  if (mode === "deferred" && finishDeferred) { fleetFixture.finish?.(); fleetFixture.finish = null; }
+  await v3.waitForTimeout(30);
+  return req;
+}
+const normalReq = await runFleetFixture("pending", runId => [
+  ["output", {alias:"db-core",seq:1,stream:"stdout",bytes:"<img src=x onerror=window.__pwn=1>界界",total_bytes:43,truncated:false}],
+  ["host", {alias:"db-core",status:"fail",exit_code:2,reason:"killed by signal",stdout_bytes:43,stderr_bytes:0,truncated:false}],
+  ["summary", {run_id:runId,ok:0,fail:1,timeout:0,skipped:0,elapsed_ms:7,min_exit:2,max_exit:2}],
+]);
+check("V3 Fleet hostile output stays text", await v3.locator(".fleet-output").evaluate(el => !el.querySelector("img") && el.textContent.includes("<img") && el.textContent.includes("界")));
+check("V3 Fleet terminal fail shows backend reason and summary", (await v3.locator(".fleet-host-status").innerText()).includes("killed by signal") && (await v3.locator(".fleet-summary").innerText()).includes("1 fail"));
+check("V3 Fleet cleans three listeners after summary", Object.values(await v3.evaluate(() => window.__fleetEventCounts())).every(n => n === 0));
+check("F2: completed run remains monitor-first with submitted snapshot",await v3.locator(".fleet-setup").isHidden() && (await v3.locator(".fleet-run-targets").textContent()) === "Targets: db-core" && (await v3.locator(".fleet-run-command").textContent()).endsWith(normalReq.text));
+const togglesBefore=calls.length;
+await v3.locator(".fleet-setup-toggle").focus(); await v3.keyboard.press("Enter");
+check("F2: keyboard toggle reopens bound setup without invokes",await v3.locator(".fleet-setup").isVisible() && await v3.locator(".fleet-setup-toggle").getAttribute("aria-expanded")==="true" && await v3.locator(".fleet-setup-toggle").getAttribute("aria-controls")===await v3.locator(".fleet-setup").getAttribute("id") && calls.length===togglesBefore);
+await v3.locator(".fleet-text").fill("edited next command");
+check("F2: editable next setup cannot change frozen run summary",(await v3.locator(".fleet-run-command").textContent()).endsWith(normalReq.text) && fleetFixture.requests.at(-1).text===normalReq.text);
+await v3.keyboard.press("Tab");
+await v3.locator(".fleet-setup-toggle").focus(); await v3.keyboard.press("Space");
+check("F2: keyboard toggle collapses without starting run",await v3.locator(".fleet-setup").isHidden() && calls.length===togglesBefore);
+await reopenFleet();
+const earlyReq = await runFleetFixture("deferred", runId => [
+  ["output", {alias:"db-core",seq:1,stream:"stdout",bytes:"early界",total_bytes:8,truncated:false}],
+  ["host", {alias:"db-core",status:"ok",exit_code:0,reason:null,stdout_bytes:8,stderr_bytes:0,truncated:false}],
+  ["summary", {run_id:runId,ok:1,fail:0,timeout:0,skipped:0,elapsed_ms:9,min_exit:0,max_exit:0}],
+]);
+check("V3 Fleet early events survive start response race", !!earlyReq && (await v3.locator(".fleet-output").innerText()).includes("early界") && (await v3.locator(".fleet-summary").innerText()).includes("1 ok"));
+await reopenFleet();
+const stopReq = await runFleetFixture("deferred", null, false);
+check("F2: pending start keeps monitor, Stop and honest phase visible",await v3.locator(".fleet-setup").isHidden() && await v3.locator(".fleet-stop").isVisible() && !await v3.locator(".fleet-stop").isDisabled() && (await v3.locator(".fleet-phase").textContent()).includes("starting"));
+const pendingStopsBefore = fleetFixture.stops.length;
+await v3.locator(".fleet-stop").click();
+check("V3 Fleet pending Stop records intent without fake success", fleetFixture.stops.length === pendingStopsBefore && (await v3.locator(".fleet-phase").innerText()).includes("Stopping") && await v3.locator(".fleet-start").isDisabled());
+fleetFixture.finish?.(); fleetFixture.finish = null;
+for (let i = 0; i < 50 && !fleetFixture.stops.includes(stopReq?.run_id); i++) await v3.waitForTimeout(20);
+check("V3 Fleet pending Stop reaches backend before terminal summary", !!stopReq && fleetFixture.stops.includes(stopReq.run_id));
+if (stopReq) await v3.evaluate(({runId}) => window.__emitTauri(`fleet://summary/${runId}`, {run_id:runId,ok:0,fail:0,timeout:0,skipped:1,elapsed_ms:3,min_exit:null,max_exit:null}), {runId:stopReq.run_id});
+await v3.waitForTimeout(100);
+check("V3 Fleet pending Stop is sent after start response", !!stopReq && fleetFixture.stops.includes(stopReq.run_id));
+await v3.locator(".tab.kind-fleet .x").click();
+fleetFixture.mode = "skipped";
+await v3.locator("#rail-tools").click(); await v3.locator("#tool-fleet").click();
+await v3.locator('.fleet-picker input[value="db-core"]').check(); await v3.locator(".fleet-text").fill("printf '<fleet>\\n'\n");
+const skipBefore = fleetFixture.requests.length;
+await v3.locator(".fleet-start").click();
+await v3.locator("#dialog-actions button").filter({ hasText:"Run" }).click();
+await v3.waitForTimeout(30);
+check("V3 Fleet all-skipped response shows summary without events", fleetFixture.requests.length === skipBefore + 1 && (await v3.locator(".fleet-summary").innerText()).includes("skipped"));
+check("F2: all-skipped remains monitor-first and editable after explicit reopen",await v3.locator(".fleet-setup").isHidden() && !await v3.locator(".fleet-start").isDisabled());
+await v3.locator(".tab.kind-fleet .x").click();
+fleetFixture.mode = "reject";
+await v3.locator("#rail-tools").click(); await v3.locator("#tool-fleet").click();
+await v3.locator('.fleet-picker input[value="db-core"]').check(); await v3.locator(".fleet-text").fill("printf '<fleet>\\n'\n");
+await v3.locator(".fleet-start").click();
+await v3.locator("#dialog-actions button").filter({ hasText:"Run" }).click();
+await v3.waitForTimeout(30);
+check("V3 Fleet start rejection stays visible", (await v3.locator(".fleet-error").innerText()).includes("OpenSSH ssh is missing"));
+check("V3 Fleet rejected start cleans listeners", Object.values(await v3.evaluate(() => window.__fleetEventCounts())).every(n => n === 0));
+const rejectInvokes=calls.length;
+await v3.locator(".fleet-setup-toggle").click();
+check("F2: start failure setup reopens editable, error survives, no retry",await v3.locator(".fleet-setup").isVisible() && await v3.locator(".fleet-text").isEditable() && (await v3.locator(".fleet-error").innerText()).includes("OpenSSH") && calls.length===rejectInvokes);
+
+await reopenFleet();
+await v3.evaluate(() => { window.__fleetListenFail = "host"; });
+const subscribeBefore = fleetFixture.requests.length;
+await v3.locator(".fleet-start").click();
+await v3.locator("#dialog-actions button").filter({hasText:"Run"}).click();
+await v3.waitForTimeout(50);
+check("V3 Fleet failed second subscription means zero start and partial cleanup", fleetFixture.requests.length === subscribeBefore && Object.values(await v3.evaluate(() => window.__fleetEventCounts())).every(n => n === 0));
+await v3.locator(".fleet-setup-toggle").focus(); await v3.keyboard.press("Enter");
+check("F2: subscription failure keeps setup editable and error visible",await v3.locator(".fleet-text").isEditable() && await v3.locator(".fleet-error").isVisible() && fleetFixture.requests.length===subscribeBefore);
+await v3.evaluate(() => { delete window.__fleetListenFail; });
+
+await reopenFleet();
+const rawScript = "printf '界'\r\nprintf 'tail'\r\n";
+await v3.locator(".fleet-file").setInputFiles({name:"exact.sh",mimeType:"text/plain",buffer:Buffer.from(rawScript)});
+await v3.waitForFunction(() => document.querySelector(".fleet-file-note").textContent.includes("exact.sh"));
+const scriptReq = await runFleetFixture("pending", null);
+check("V3 Fleet script preserves loaded UTF-8 and CRLF bytes for backend normalization", scriptReq.mode === "script" && scriptReq.text === rawScript, JSON.stringify(scriptReq));
+check("F2: script summary keeps actual file metadata and CRLF snapshot",(await v3.locator(".fleet-run-command").textContent()).includes(`exact.sh (${Buffer.byteLength(rawScript)} bytes)`) && (await v3.locator(".fleet-run-command").textContent()).endsWith(rawScript));
+async function fleetEmit(req, topic, payload) {
+  await v3.evaluate(({name,payload}) => window.__emitTauri(name,payload), {name:`fleet://${topic}/${req.run_id}`,payload});
+}
+async function fleetEnd(req, status = "ok", reason = null) {
+  await fleetEmit(req,"host",{alias:"db-core",status,exit_code:status === "ok" ? 0 : null,reason,stdout_bytes:0,stderr_bytes:0,truncated:false});
+  await fleetEmit(req,"summary",{run_id:req.run_id,ok:status === "ok" ? 1 : 0,fail:0,timeout:status === "timeout" ? 1 : 0,skipped:status === "skipped" ? 1 : 0,elapsed_ms:9,min_exit:null,max_exit:null});
+}
+await fleetEnd(scriptReq);
+for (const early of [true,false]) {
+  await reopenFleet();
+  const req=await runFleetFixture(early ? "deferred-malformed" : "malformed",null,false);
+  const beforeSummary=calls.length;
+  if (early) await fleetEmit(req,"summary",{run_id:req.run_id,ok:99,fail:0,timeout:0,skipped:0,elapsed_ms:9,min_exit:null,max_exit:null});
+  check(`F3 ${early}: malformed summary cannot finalize`,await v3.locator(".fleet-start").isDisabled() && Object.values(await v3.evaluate(()=>window.__fleetEventCounts())).filter(n=>n===1).length===3);
+  await fleetEmit(req,"output",{alias:"db-core",seq:1,stream:"stdout",bytes:"last valid output",total_bytes:17,truncated:false});
+  await fleetEnd(req);
+  if (early) {
+    check("F3: early valid summary paints before malformed response resolves",(await v3.locator(".fleet-summary").textContent()).includes("1 ok") && (await v3.locator(".fleet-output").textContent()).includes("last valid output") && await v3.locator(".fleet-start").isDisabled());
+    fleetFixture.finish(); fleetFixture.finish=null;
+  }
+  await v3.waitForTimeout(50);
+  check(`F3 ${early ? "summary-before-malformed-response" : "malformed-response-before-summary"}: final truth and cleanup`,(await v3.locator(".fleet-summary").textContent()).includes("1 ok") && await v3.locator(".fleet-phase").textContent()==="Finished" && !await v3.locator(".fleet-start").isDisabled() && await v3.locator(".fleet-stop").isDisabled() && Object.values(await v3.evaluate(()=>window.__fleetEventCounts())).every(n=>n===0));
+  check(`F3 ${early}: malformed response error honest, output retained, no retry`,(await v3.locator(".fleet-error").textContent()).includes("Invalid Fleet start response") && (await v3.locator(".fleet-output").textContent()).includes("last valid output") && calls.length===beforeSummary && await v3.locator(".fleet-setup").isHidden());
+}
+await reopenFleet();
+const retainReq = await runFleetFixture("pending", null);
+const startCount = fleetFixture.requests.length;
+await v3.locator(".fleet-start").evaluate(el => el.click());
+check("V3 Fleet active run blocks duplicate start", fleetFixture.requests.length === startCount && await v3.locator(".fleet-start").isDisabled());
+await fleetEmit(retainReq,"output",{alias:"db-core",seq:2,stream:"stderr",bytes:"tail界",total_bytes:65542,truncated:true});
+await fleetEmit(retainReq,"output",{alias:"db-core",seq:1,stream:"stdout",bytes:"界".repeat(21845),total_bytes:65535,truncated:false});
+await fleetEmit(retainReq,"output",{alias:"db-core",seq:2,stream:"stderr",bytes:"duplicate",total_bytes:65542,truncated:true});
+const retained = await v3.locator(".fleet-output").evaluate(el => ({bytes:new TextEncoder().encode(el.textContent).length,text:el.textContent,stderr:el.querySelector('[data-stream="stderr"]')?.textContent}));
+check("V3 Fleet combined retention is 65536 UTF-8 bytes or less with safe reordered stderr tail", retained.bytes <= 65536 && retained.bytes > 65000 && retained.text.endsWith("tail界") && !retained.text.includes("�") && !retained.text.includes("duplicate") && retained.stderr === "tail界", JSON.stringify({bytes:retained.bytes,stderr:retained.stderr}));
+check("V3 Fleet truncation and raw counters remain honest", (await v3.locator(".fleet-byte-note").innerText()).includes("65542 raw bytes") && (await v3.locator(".fleet-host-status").innerText()).includes("truncated"));
+const outputBeforeInvalid = await v3.locator(".fleet-output").textContent();
+await fleetEmit(retainReq,"output",{alias:"db-core",seq:-1,stream:"stdout",bytes:"invalid",total_bytes:1,truncated:false});
+await fleetEmit(normalReq,"output",{alias:"db-core",seq:3,stream:"stdout",bytes:"stale",total_bytes:5,truncated:false});
+await fleetEmit(retainReq,"output",{alias:"unknown",seq:3,stream:"stdout",bytes:"unknown",total_bytes:7,truncated:false});
+await fleetEmit(retainReq,"host",{alias:"db-core",status:["ok"],exit_code:0,reason:null,stdout_bytes:0,stderr_bytes:0,truncated:false});
+check("V3 Fleet coerced status cannot become terminal truth", (await v3.locator(".fleet-host-status").innerText()).includes("awaiting result"));
+check("V3 Fleet malformed unknown-host and stale-run events cannot mutate retained output", await v3.locator(".fleet-output").textContent() === outputBeforeInvalid && (await v3.locator(".fleet-error").innerText()).includes("Invalid Fleet payload"));
+const fleetNavOffset = calls.length;
+const fleetNavCalls = calls.filter(c => ["fleet_start","fleet_stop","pty_spawn"].includes(c.cmd)).length;
+await v3.locator('.tab:not(.kind-fleet):not(.dead)').first().click();
+await fleetEmit(retainReq,"output",{alias:"db-core",seq:3,stream:"stderr",bytes:"navigation-tail",total_bytes:65557,truncated:true});
+await v3.locator(".tab.kind-fleet").click();
+const fleetNavState = {tail:(await v3.locator(".fleet-output").textContent()).slice(-40),before:fleetNavCalls,after:calls.filter(c => ["fleet_start","fleet_stop","pty_spawn"].includes(c.cmd)).length};
+check("V3 Fleet navigation retains live output without execution side effects", fleetNavState.tail.endsWith("navigation-tail") && fleetNavState.after === fleetNavState.before,JSON.stringify({...fleetNavState,delta:calls.slice(fleetNavOffset)}));
+await fleetEnd(retainReq,"timeout");
+check("V3 Fleet timeout comes from backend with no invented exit or per-host duration", (await v3.locator(".fleet-host-status").innerText()).includes("timeout") && await v3.locator(".fleet-exit").innerText() === "—" && (await v3.locator(".fleet-summary").innerText()).includes("1 timeout") && !(await v3.locator(".fleet-panel thead").innerText()).includes("DURASI"));
+
+await reopenFleet();
+const retryReq = await runFleetFixture("pending",null);
+fleetFixture.stopFails = true;
+await v3.locator(".fleet-stop").click();
+await v3.waitForFunction(() => document.querySelector(".fleet-error").textContent.includes("Stop failed"));
+check("V3 Fleet failed Stop stays active with retry and listeners", !await v3.locator(".fleet-stop").isDisabled() && await v3.locator(".fleet-start").isDisabled() && Object.values(await v3.evaluate(() => window.__fleetEventCounts())).filter(n => n === 1).length === 3);
+fleetFixture.stopFails = false;
+await v3.locator(".fleet-stop").click();
+check("V3 Fleet Stop ack never fabricates completion", (await v3.locator(".fleet-phase").innerText()).includes("Stopping") && await v3.locator(".fleet-start").isDisabled());
+await fleetEnd(retryReq,"skipped","stopped by user");
+check("V3 Fleet stopped host shows backend reason and cleans listeners", (await v3.locator(".fleet-host-status").innerText()).includes("stopped by user") && Object.values(await v3.evaluate(() => window.__fleetEventCounts())).every(n => n === 0));
+
+await reopenFleet();
+const closeReq = await runFleetFixture("pending",null);
+await v3.locator(".tab.kind-fleet .x").click();
+await v3.keyboard.press("Escape");
+check("V3 Fleet Escape cancels active close and preserves run", await v3.locator(".fleet-panel").count() === 1 && Object.values(await v3.evaluate(() => window.__fleetEventCounts())).filter(n => n === 1).length === 3);
+await v3.locator(".tab.kind-fleet .x").click();
+await v3.locator("#dialog-actions button").filter({hasText:"Stop and close"}).click();
+check("V3 Fleet close waits for backend summary after Stop", fleetFixture.stops.includes(closeReq.run_id) && await v3.locator(".fleet-panel").count() === 1);
+await fleetEnd(closeReq,"skipped","stopped by user");
+await v3.waitForFunction(() => !document.querySelector(".fleet-panel"));
+check("V3 Fleet close teardown leaves zero Fleet listeners", Object.values(await v3.evaluate(() => window.__fleetEventCounts())).every(n => n === 0));
+await v3.locator("#rail-tools").click(); await v3.locator("#tool-fleet").click();
+await v3.locator('.fleet-picker input[value="db-core"]').check();
+await v3.locator(".fleet-text").fill("printf 'snapshot'\n");
+const visualReq = await runFleetFixture("pending",null);
+await fleetEmit(visualReq,"output",{alias:"db-core",seq:1,stream:"stdout",bytes:"Fixture output: awaiting backend result\n",total_bytes:40,truncated:false});
+const fleetGeometry=[];
+for (const [width,height] of [[1440,900],[1100,720],[760,480]]) {
+  await v3.setViewportSize({width,height});
+  await v3.locator(".fleet-panel").evaluate(el => { el.scrollTop=0; });
+  const geometry = await v3.locator(".fleet-panel").evaluate(el => { const r=el.getBoundingClientRect(); return {x:r.x,right:r.right,bottom:r.bottom,clientHeight:el.clientHeight,scrollHeight:el.scrollHeight,overflow:getComputedStyle(el).overflow,background:getComputedStyle(el).backgroundColor,pageOverflow:document.documentElement.scrollWidth>innerWidth}; });
+  check(`V3 Fleet ${width}: workspace fits and scrolls without page overflow`,geometry.x>=0 && geometry.right<=width && geometry.bottom<=height && !geometry.pageOverflow && geometry.overflow === "auto",JSON.stringify(geometry));
+  await v3.locator(".fleet-setup-toggle").click();
+  const checkbox = await v3.locator('.fleet-select-all').evaluate(el => ({width:el.getBoundingClientRect().width,labelWidth:el.parentElement.getBoundingClientRect().width}));
+  check(`V3 Fleet ${width}: Select all checkbox keeps native width`,checkbox.width>0 && checkbox.width<=24 && checkbox.width<checkbox.labelWidth/2,JSON.stringify(checkbox));
+  await v3.screenshot({path:`${V3_EVIDENCE_DIR}/fleet-${width}.png`,omitBackground:false});
+  await v3.locator(".fleet-setup-toggle").click();
+  for (const collapsed of [false,true]) {
+    if (collapsed) await v3.locator("#panel-toggle").click();
+    await v3.locator(".fleet-panel").evaluate(el=>{el.scrollTop=0;});
+    const monitor=await v3.locator(".fleet-panel").evaluate(el=>{const r=s=>{const b=el.querySelector(s).getBoundingClientRect();return {top:b.top,bottom:b.bottom,right:b.right};};return {setup:el.querySelector(".fleet-setup").hidden,results:r(".fleet-results"),output:r(".fleet-output"),stop:r(".fleet-stop"),toggle:r(".fleet-setup-toggle"),overflow:document.documentElement.scrollWidth>innerWidth};});
+    check(`F2 ${width} sidebar ${collapsed}: monitor primary and Stop reachable`,monitor.setup && monitor.results.top<height*0.7 && monitor.output.top<height && monitor.stop.bottom<=height && monitor.toggle.bottom<=height && !monitor.overflow,JSON.stringify(monitor));
+    await v3.screenshot({path:`${V3_EVIDENCE_DIR}/fleet-monitor-${width}-${collapsed}.png`,omitBackground:false});
+    if (collapsed) await v3.locator("#panel-toggle").click();
+  }
+  await v3.locator(".fleet-output").evaluate(el => el.blur());
+  await v3.locator(".fleet-output").focus();
+  const outputReachable=await v3.locator(".fleet-output").evaluate(el=>{const r=el.getBoundingClientRect();return document.activeElement===el && r.top>=0 && r.top<innerHeight;});
+  check(`V3 Fleet ${width}: output reachable by focus within scrolling pane`,outputReachable);
+  await v3.screenshot({path:`${V3_EVIDENCE_DIR}/fleet-output-${width}.png`,omitBackground:false});
+  fleetGeometry.push({width,height,...geometry,outputReachable});
+}
+writeFileSync(`${V3_EVIDENCE_DIR}/fleet-geometry.json`,JSON.stringify(fleetGeometry,null,2));
+await fleetEnd(visualReq);
+check("V3 Fleet no CSP violations or page errors", errors.length === 0 && await v3.evaluate(() => (window.__cspViolations || []).length === 0));
+
+// F1 hostile, long aliases use real session creation and manual tab split.
+const longAlias=`${HOSTILE}${"-界-session".repeat(24)}`;
+sampleHosts.push({...sampleHosts[0],name:longAlias});
+await v3.reload();
+await v3.locator(".host-item").first().waitFor();
+await v3.locator("#rail-tools").click(); await v3.locator("#tool-fleet").click();
+await v3.locator(".fleet-picker input").evaluateAll((inputs,alias)=>{inputs.find(i=>i.value===alias).checked=true;},longAlias);
+await v3.locator(".fleet-text").fill(HOSTILE);
+const hostileReq=await runFleetFixture("pending",null);
+await fleetEmit(hostileReq,"output",{alias:longAlias,seq:1,stream:"stdout",bytes:HOSTILE,total_bytes:Buffer.byteLength(HOSTILE),truncated:false});
+for (const [width,height] of [[1440,900],[1100,720],[760,480]]) {
+  await v3.setViewportSize({width,height});
+  for (const collapsed of [false,true]) {
+    if (collapsed) await v3.locator("#panel-toggle").click();
+    await v3.locator(".fleet-panel").evaluate(el=>{el.scrollTop=0;});
+    const actual=await v3.locator(".fleet-run-context").evaluate(el=>({targets:el.querySelector(".fleet-run-targets").textContent,command:el.querySelector(".fleet-run-command").textContent,children:el.querySelectorAll("img").length,right:el.getBoundingClientRect().right}));
+    check(`F2 hostile ${width} sidebar ${collapsed}: truthful inert compact snapshot`,actual.targets===`Targets: ${longAlias}` && actual.command===`Command: ${HOSTILE}` && actual.children===0 && actual.right<=width && await v3.locator(".fleet-setup").isHidden() && await v3.evaluate(()=>document.documentElement.scrollWidth<=innerWidth && !window.__pwn),JSON.stringify(actual));
+    const outputBox=await v3.locator(".fleet-output").boundingBox();
+    check(`F2 hostile ${width} sidebar ${collapsed}: dedicated output visible above fold`,outputBox.y+30<height-24,JSON.stringify(outputBox));
+    await v3.screenshot({path:`${V3_EVIDENCE_DIR}/fleet-hostile-${width}-${collapsed}.png`,omitBackground:false});
+    const offset=calls.length;
+    await v3.locator(".fleet-setup-toggle").click();
+    check(`F2 hostile ${width} sidebar ${collapsed}: setup reachable without invoke`,await v3.locator(".fleet-setup").isVisible() && calls.length===offset && await v3.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await v3.screenshot({path:`${V3_EVIDENCE_DIR}/fleet-hostile-setup-${width}-${collapsed}.png`,omitBackground:false});
+    await v3.locator(".fleet-setup-toggle").click();
+    if (collapsed) await v3.locator("#panel-toggle").click();
+  }
+}
+await fleetEmit(hostileReq,"host",{alias:longAlias,status:"ok",exit_code:0,reason:null,stdout_bytes:Buffer.byteLength(HOSTILE),stderr_bytes:0,truncated:false});
+await fleetEmit(hostileReq,"summary",{run_id:hostileReq.run_id,ok:1,fail:0,timeout:0,skipped:0,elapsed_ms:1,min_exit:null,max_exit:null});
+await v3.locator(".tab.kind-fleet .x").click();
+await v3.locator('.host-item[data-host="db-core"] .h-name').click();
+await v3.evaluate(alias=>[...document.querySelectorAll(".host-item")].find(el=>el.dataset.host===alias).querySelector(".h-name").click(),longAlias);
+await v3.waitForFunction(()=>document.querySelectorAll(".tab.kind-terminal").length===2);
+const splitTabs=v3.locator(".tab.kind-terminal");
+await v3.setViewportSize({width:1440,height:900});
+await splitTabs.first().scrollIntoViewIfNeeded();
+const fromBox=await splitTabs.nth(1).boundingBox(),toBox=await splitTabs.first().boundingBox();
+await v3.mouse.move(fromBox.x+30,fromBox.y+fromBox.height/2); await v3.mouse.down();
+await v3.mouse.move(fromBox.x+42,fromBox.y+fromBox.height/2);
+await v3.mouse.move(toBox.x+toBox.width/2,toBox.y+toBox.height/2,{steps:8}); await v3.mouse.up();
+await v3.waitForFunction(()=>document.querySelectorAll(".term-pane-label").length===2);
+await splitTabs.first().click();
+await v3.waitForTimeout(100);
+await v3.evaluate(()=>window.__emitTauri("pty://output/4242","\u001b[2J\u001b[H"));
+for (const [width,height] of [[1440,900],[1100,720],[760,480]]) {
+  await v3.setViewportSize({width,height});
+  for (const collapsed of [false,true]) {
+    if (collapsed) await v3.locator("#panel-toggle").click();
+    await v3.locator(".term-side textarea").nth(1).focus();
+    const labels=await v3.locator(".term-side").evaluateAll(sides=>sides.map(s=>{const l=s.querySelector(".term-pane-label"),r=l.getBoundingClientRect();return {text:l.textContent,title:l.title,aria:s.getAttribute("aria-label"),kids:l.children.length,ellipsis:getComputedStyle(l).textOverflow,clipped:l.scrollWidth>l.clientWidth,focused:s.classList.contains("focused"),fits:r.x>=0 && r.right<=innerWidth && r.bottom<=innerHeight};}));
+    check(`F1 hostile ${width} sidebar ${collapsed}: actual mapping, ellipsis and focus`,labels[0].text==="db-core" && labels[1].text===longAlias && labels[1].clipped && labels[1].focused && labels.every(l=>l.text===l.title && l.text===l.aria && l.kids===0 && l.ellipsis==="ellipsis" && l.fits) && await v3.locator(".term-banner").count()===0 && await v3.evaluate(()=>!window.__pwn && document.documentElement.scrollWidth<=innerWidth),JSON.stringify(labels));
+    await v3.screenshot({path:`${V3_EVIDENCE_DIR}/split-hostile-${width}-${collapsed}.png`,omitBackground:false});
+    if (collapsed) await v3.locator("#panel-toggle").click();
+  }
+}
+sampleHosts.pop();
+
+
+await v3.close();
+storedSettings = v3Settings;
+
 const fails = results.filter((r) => r.startsWith("FAIL")).length;
+writeFileSync(`${V3_EVIDENCE_DIR}/checks.log`, results.join("\n") + "\n");
 console.log(`\n${results.length - fails}/${results.length} passed`);
 // identity of failed checks on stderr too (U7 cold-start flake went unrecorded)
 if (fails) console.error("FAILED checks:\n" + results.filter((r) => r.startsWith("FAIL")).join("\n"));

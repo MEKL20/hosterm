@@ -10,8 +10,8 @@
   <body>
     <div id="app">
       <button id="panel-toggle" class="icon" type="button"
-              aria-expanded="false" aria-controls="nav-rail section-panel"
-              title="Expand sidebar">
+              aria-expanded="true" aria-controls="section-panel"
+              aria-label="Collapse sidebar" title="Collapse sidebar">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"
              stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
           <line class="pt-line pt-1" x1="3" y1="4.5" x2="13" y2="4.5"/>
@@ -32,6 +32,15 @@
           </button>
         </div>
 
+        <button id="rail-tools" class="rail-item" type="button" aria-label="Tools" title="Tools" aria-haspopup="dialog" aria-controls="shell-tools" aria-expanded="false">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M5 3V2h6v1M2 7h12"/></svg>
+        </button>
+        <div id="shell-tools" role="dialog" aria-label="Tools" hidden>
+          <button id="tool-snippets" type="button">Snippets</button>
+          <button id="tool-ai" type="button">Assistant</button>
+          <button id="tool-fleet" type="button">Fleet Run</button>
+          <button id="tool-settings" type="button">Settings</button>
+        </div>
         <div class="rail-foot">
           <button id="user-chip" class="user-chip" type="button" data-state="signed-out" aria-haspopup="dialog" aria-controls="signin-popover" aria-expanded="false" aria-label="Google account preview, signed out"></button>
           <template id="google-chip-signed-out-template">
@@ -132,7 +141,17 @@
           </div>
         </div>
         <div id="workbench">
-          <div id="panels"></div>
+          <div id="panels">
+            <section id="workspace-empty" aria-labelledby="workspace-empty-title" hidden>
+              <h1 id="workspace-empty-title">Add your first host</h1>
+              <p>Add a host to ~/.ssh/config, open the raw config, or start a local terminal.</p>
+              <div class="empty-actions">
+                <button id="empty-add" class="primary" type="button">Add host</button>
+                <button id="empty-raw" type="button">Raw config</button>
+                <button id="empty-local" type="button">Local terminal</button>
+              </div>
+            </section>
+          </div>
           <aside id="ai-drawer" class="drawer drawer-ai" aria-label="AI assistant" hidden>
             <header class="drawer-head">
               <h2>Assistant</h2>
@@ -206,6 +225,28 @@
       </main>
     </div>
 
+    <template id="fleet-tab-template">
+      <div class="tab kind-fleet" role="tab" tabindex="0" aria-selected="false"><span class="t-label">Fleet Run</span><button class="x icon" type="button" aria-label="Close Fleet Run">×</button></div>
+    </template>
+    <template id="fleet-panel-template">
+      <section class="panel fleet-panel" aria-label="Fleet Run">
+        <header class="fleet-heading"><div><h1>Fleet Run</h1><p>Run a command or script across selected SSH hosts.</p></div><span class="fleet-phase" role="status" aria-live="polite">Ready</span></header>
+        <div class="fleet-run-context" hidden><p class="fleet-run-targets"></p><p class="fleet-run-command"></p></div>
+        <button class="fleet-setup-toggle" type="button" aria-expanded="true" hidden>Hide setup</button>
+        <div class="fleet-setup">
+          <fieldset class="fleet-targets"><legend>Targets</legend><label class="fleet-all"><input type="checkbox" class="fleet-select-all" /> Select all</label><div class="fleet-picker"></div><p class="fleet-target-note">Password hosts are skipped. Backend checks eligibility again.</p></fieldset>
+          <fieldset class="fleet-command"><legend>Command / script</legend><label>Mode<select class="fleet-mode"><option value="command">Command</option><option value="script">Script (bash -s)</option></select></label><label>Text<textarea class="fleet-text" rows="4" spellcheck="false" placeholder="Enter command or script"></textarea></label><label>Load script file<input class="fleet-file" type="file" accept=".sh,.bash,.txt" /></label><span class="fleet-file-note"></span><div class="fleet-limits"><label>Timeout per host (seconds)<input class="fleet-timeout" type="number" min="5" max="600" step="1" value="60" /></label><label>Concurrency<input class="fleet-concurrency" type="number" min="1" max="20" step="1" value="5" /></label></div><p>Multiline command uses bash -s. Script line endings are normalized by backend.</p></fieldset>
+        </div>
+        <div class="fleet-actions"><button class="fleet-start primary" type="button">Review and run</button><button class="fleet-stop" type="button" disabled>Stop</button></div>
+        <p class="fleet-error" role="alert" hidden></p>
+        <section class="fleet-results" aria-label="Fleet results"><h2>Results</h2><p class="fleet-summary" role="status" aria-live="polite">No run yet. Select targets and review before execution.</p><div class="fleet-table-scroll"><table><thead><tr><th scope="col">Host</th><th scope="col">Status / reason</th><th scope="col">Exit</th><th scope="col">Output preview</th></tr></thead><tbody></tbody></table></div></section>
+        <section class="fleet-detail" aria-label="Selected host output"><h2 class="fleet-output-title">Output</h2><p class="fleet-byte-note">Select a result host to inspect stdout and stderr.</p><pre class="fleet-output" tabindex="0" aria-label="Host output"></pre><p class="fleet-hint"></p></section>
+        <p class="fleet-safety">Stop and timeout stop local SSH only. Remote processes may continue. Output retains at most 65,536 UTF-8 bytes per host; older output is discarded. No replay after reload.</p>
+      </section>
+    </template>
+    <template id="fleet-target-template"><label class="fleet-target"><input type="checkbox" /><span class="fleet-alias"></span><span class="fleet-address"></span><span class="fleet-eligibility"></span></label></template>
+    <template id="fleet-result-template"><tr><td><button type="button" class="fleet-host-output"></button></td><td class="fleet-host-status"></td><td class="fleet-exit"></td><td><pre class="fleet-preview"></pre></td></tr></template>
+
     <div id="settings-scrim" class="settings-scrim hidden">
       <section id="settings-panel" class="settings" role="dialog" aria-modal="true" aria-labelledby="settings-title" tabindex="-1">
         <header class="settings-head">
@@ -235,7 +276,7 @@
                 <div class="set-label">Theme</div>
                 <div class="preset-grid" role="group" aria-label="Theme presets">
                   <button class="preset" data-preset="dusk" aria-pressed="true" aria-label="Dusk theme, selected">
-                    <span class="preset-swatch" aria-hidden="true" style="--pb:#191512;--ps:#221c17;--pa:#e2a35c;--pt:#f2e9dc">
+                    <span class="preset-swatch" aria-hidden="true" style="--pb:#0d0d0d;--ps:#1a1a1a;--pa:#e2a35c;--pt:#f2f2f2">
                       <span class="sw-row"><span class="sw-text">Aa</span><span class="sw-accent"></span></span>
                       <span class="sw-surface"></span>
                     </span>
@@ -286,10 +327,10 @@
               <div class="set-block">
                 <div class="set-label">Preview</div>
                 <div class="live-preview pv" id="pv-mock">
-                  <div class="pv-tabs"><span class="pv-tab">prod-web</span><span class="pv-tab on">db-core</span></div>
+                  <div class="pv-tabs"><span class="pv-tab">Inactive tab</span><span class="pv-tab on">Active tab</span></div>
                   <div class="pv-body">
                     <span class="pv-btn">Run once</span>
-                    <span class="pv-line"><span class="pv-user">demo@prod-web</span>:~$ <span class="pv-cursor"></span></span>
+                    <span class="pv-line"><span class="pv-user">Text preview</span> <span class="pv-cursor"></span></span>
                   </div>
                 </div>
               </div>
@@ -674,6 +715,43 @@
     </div>
 
     <!-- Static templates cloned by the renderer — NO dynamic innerHTML (ADR-8) -->
+    <template id="sftp-panel-template">
+      <div class="sftp-wrap">
+        <div class="sftp-panes">
+          <section class="sftp-pane" aria-label="Local files">
+            <div class="pane-head">
+              <span class="pane-title">This PC — local</span><span class="chip"></span>
+              <span class="ph-acts"><button class="sftp-download" title="Download ke pane ini — pilih file remote dulu, atau Ctrl+Enter">◂ Download</button></span>
+            </div>
+            <div class="sftp-toolbar">
+              <button class="loc-up icon" aria-label="Parent local directory" title="Parent directory"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 12 6-6 6 6M12 6v14"/></svg></button>
+              <input class="loc-path" aria-label="Local directory" placeholder="local directory" />
+              <button class="loc-go">Go</button>
+              <button class="loc-refresh icon" aria-label="Reload local directory" title="Reload directory"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg></button>
+            </div>
+            <div class="sftp-columns" aria-hidden="true"><span>Name</span><span>Size</span></div>
+            <div class="loc-list" role="group" aria-label="Local directory entries"></div>
+          </section>
+          <section class="sftp-pane" aria-label="Remote files">
+            <div class="pane-head">
+              <span class="pane-title sftp-remote-title"></span><span class="chip"></span>
+              <span class="ph-acts"><button class="sftp-upload" title="Upload ke pane ini — pilih file lokal dulu, atau Ctrl+Enter">Upload ▸</button></span>
+            </div>
+            <div class="sftp-toolbar">
+              <button class="sftp-up icon" aria-label="Parent directory" title="Parent directory"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m6 12 6-6 6 6M12 6v14"/></svg></button>
+              <input class="sftp-path" aria-label="Remote directory" placeholder="remote path (empty = home)" />
+              <button class="sftp-go">Go</button>
+              <button class="sftp-refresh icon" aria-label="Reload directory" title="Reload directory"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 12-1l2 3M4 15l2 3a7 7 0 0 0 12-1"/></svg></button>
+            </div>
+            <div class="sftp-columns" aria-hidden="true"><span>Name</span><span>Size</span></div>
+            <div class="sftp-list" role="group" aria-label="Remote directory entries"></div>
+          </section>
+        </div>
+        <div class="xfer-bar"></div>
+        <div class="xfer-strip"><div class="xs-rows"></div><div class="sftp-status" role="status" aria-live="polite"></div></div>
+        <div class="sftp-hint">Pilih file → klik pane tujuan / drag manual mouse — HTML5 DnD tidak dipakai</div>
+      </div>
+    </template>
     <template id="ans-host-row-template">
       <label class="ans-host-row">
         <input type="checkbox" class="ans-host-cb" />

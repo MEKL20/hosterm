@@ -385,6 +385,14 @@ function renderGoogleAccount() {
   // Backup/Restore are only reachable with a connected account (they need a
   // live Drive token backend-side).
   $("#drive-actions").hidden = !signedIn;
+  if (!$("#signin-popover").hidden) positionShellPopover($("#signin-popover"), chip);
+}
+
+function positionShellPopover(popover: HTMLElement, trigger: HTMLElement) {
+  const r = trigger.getBoundingClientRect();
+  const x = r.right + 8;
+  popover.style.left = `${Math.max(8, Math.min(x, window.innerWidth - popover.offsetWidth - 8))}px`;
+  popover.style.top = `${Math.max(8, Math.min(r.top, window.innerHeight - popover.offsetHeight - 8))}px`;
 }
 
 function setGooglePopover(open: boolean, restoreFocus = false) {
@@ -392,6 +400,7 @@ function setGooglePopover(open: boolean, restoreFocus = false) {
   $("#signin-popover").hidden = !open;
   chip.setAttribute("aria-expanded", String(open));
   if (open) {
+    positionShellPopover($("#signin-popover"), chip);
     const signedIn = googleAccount !== null;
     $(signedIn ? "#signout-btn" : "#signin-btn").focus();
   } else if (restoreFocus) {
@@ -1805,8 +1814,8 @@ function resolveAiHeadTag(): string {
 // Sample prompts are UI affordances only (D-AI12: empty state + sample prompt,
 // no fake card). Clicking one fills the input; it never sends or renders a card.
 const AI_SAMPLE_PROMPTS = [
-  "What is using the disk on prod-web?",
-  "Show me a safe way to free up space on prod-web",
+  "Which host is using the most disk?",
+  "Suggest safe ways to free up disk space on a host",
 ];
 
 function renderAiEmptyState() {
@@ -2862,7 +2871,13 @@ function ansRenderHistory(entries: AnsibleHistoryEntry[]) {
 }
 
 // ---------- sidebar ----------
+let hostsLoaded = false;
+function syncWorkspaceEmpty() {
+  $("#workspace-empty").hidden = !hostsLoaded || hosts.length !== 0 || openTabIds().length !== 0;
+}
 async function loadHosts() {
+  hostsLoaded = false;
+  syncWorkspaceEmpty();
   const list = $("#host-list");
   // loading = 3 static skeleton rows (--hover, pulse-free) instead of spinner-replace
   // (redesign §4.1/G2, fix #5 sidebar) — container height stays stable, no jump
@@ -2884,6 +2899,8 @@ async function loadHosts() {
     console.error(e);
     return;
   }
+  hostsLoaded = true;
+  syncWorkspaceEmpty();
   renderHostList();
 }
 
@@ -2981,11 +2998,11 @@ function refreshHostDots() {
 }
 
 // app version for the status bar; keep in sync with package.json / tauri.conf.json
-const APP_VERSION = "v0.18.0";
+const APP_VERSION = "v0.19.0";
 
 // status bar updater (§4.3): dipanggil dari activateTab (semua jenis tab),
 // openTerminal/splitTerminal/closeTab dan busy() SFTP.
-// FR-SH8 (Dusk U-D2): left = "host · user@ip:port · connected"; right cluster
+// FR-SH8 (Dusk U-D2): left = "host · user@ip:port · PTY active"; right cluster
 // = "N live · UTF-8 · LF · shell · clock" (+ pre-existing xfer/version).
 // Display-only, derived from the existing session maps — no session behavior
 // changes.
@@ -2997,7 +3014,8 @@ function updateStatusBar() {
     sftpSessions.get(id as number)?.host ??
     editorSessions.get(id as number)?.host;
   const h = hostName ? hosts.find((x) => x.name === hostName) : undefined;
-  const n = sessions.size + splitSessions.size;
+  const n = [...sessions.values(), ...splitSessions.values()].filter(s => s.ptyId != null).length;
+  syncWorkspaceEmpty();
   const el = document.getElementById("sb-left");
   if (el) {
     el.textContent = "";
@@ -3009,7 +3027,7 @@ function updateStatusBar() {
       const host = document.createElement("span");
       host.className = "sb-host";
       host.textContent = hostName;
-      el.append(host, document.createTextNode(` · ${addr} · ${connected ? "connected" : "idle"}`));
+      el.append(host, document.createTextNode(` · ${addr} · ${connected ? "PTY active" : "idle"}`));
     }
   }
   const live = document.getElementById("sb-live");
@@ -3399,7 +3417,7 @@ let panelCollapsed = false;
 // rail items in sync (a rail item "expands" the panel when active), persists the
 // collapsed state, and refits terminals. Assigned the real impl in the wire-up;
 // a no-op stub keeps early calls safe before DOMContentLoaded.
-let setPanelCollapsed: (collapsed: boolean) => void = () => {};
+let setPanelCollapsed: (collapsed: boolean, persist?: boolean) => void = () => {};
 
 // Reflect the collapsed state on every rail item's aria-expanded: the active
 // item's panel is expanded iff the panel is not collapsed; inactive items point
@@ -3637,40 +3655,8 @@ async function openSftp(host: string) {
   panel.className = "panel";
   panel.dataset.tab = String(tabId);
   panel.setAttribute("role", "tabpanel");
-  panel.innerHTML = `
-    <div class="sftp-wrap">
-      <div class="sftp-panes">
-        <div class="sftp-pane">
-          <div class="pane-head">
-            <span class="pane-title">This PC — local</span><span class="chip"></span>
-            <span class="ph-acts"><button class="sftp-download" title="Download ke pane ini — pilih file remote dulu, atau Ctrl+Enter">◂ Download</button></span>
-          </div>
-          <div class="sftp-toolbar">
-            <button class="loc-up icon" aria-label="Parent local directory" title="Parent directory">${ICONS.up}</button>
-            <input class="loc-path" placeholder="local directory" />
-            <button class="loc-go">Go</button>
-            <button class="loc-refresh icon" aria-label="Reload local directory" title="Reload directory">${ICONS.reload}</button>
-          </div>
-          <div class="loc-list"></div>
-        </div>
-        <div class="sftp-pane">
-          <div class="pane-head">
-            <span class="pane-title">${esc(host)} — remote</span><span class="chip"></span>
-            <span class="ph-acts"><button class="sftp-upload" title="Upload ke pane ini — pilih file lokal dulu, atau Ctrl+Enter">Upload ▸</button></span>
-          </div>
-          <div class="sftp-toolbar">
-            <button class="sftp-up icon" aria-label="Parent directory" title="Parent directory">${ICONS.up}</button>
-            <input class="sftp-path" placeholder="remote path (empty = home)" />
-            <button class="sftp-go">Go</button>
-            <button class="sftp-refresh icon" aria-label="Reload directory" title="Reload directory">${ICONS.reload}</button>
-          </div>
-          <div class="sftp-list"></div>
-        </div>
-      </div>
-      <div class="xfer-bar"></div>
-      <div class="xfer-strip"><div class="xs-rows"></div><div class="sftp-status"></div></div>
-      <div class="sftp-hint">Pilih file → klik pane tujuan / drag manual mouse — HTML5 DnD tidak dipakai</div>
-    </div>`;
+  panel.appendChild(($("#sftp-panel-template") as HTMLTemplateElement).content.cloneNode(true));
+  panel.querySelector<HTMLElement>(".sftp-remote-title")!.textContent = `${host} — remote`;
   $("#panels").appendChild(panel);
 
   const q = (sel: string) => panel.querySelector(sel) as HTMLElement;
@@ -4509,8 +4495,297 @@ function showTabMenu(ev: MouseEvent, tabId: number) {
 }
 
 function openTabIds(): number[] {
-  return [...sessions.keys(), ...editorSessions.keys(), ...sftpSessions.keys()];
+  return [...sessions.keys(), ...editorSessions.keys(), ...sftpSessions.keys(), ...(fleetView ? [fleetView.id] : [])];
 }
+
+// ---------- Fleet adapter (frozen SDD §12.3; no execution on navigation) ----------
+interface FleetSummary { run_id: string; ok: number; fail: number; timeout: number; skipped: number; elapsed_ms: number; min_exit: number | null; max_exit: number | null }
+interface FleetPlan { alias: string; eligible: boolean; status: "queued" | "skipped"; reason: string | null }
+interface FleetStartResponse { run_id: string; hosts: FleetPlan[]; finished: boolean; summary: FleetSummary | null }
+interface FleetChunk { alias: string; seq: number; stream: "stdout" | "stderr"; bytes: string; total_bytes: number; truncated: boolean }
+interface FleetDone { alias: string; status: "ok" | "fail" | "timeout" | "skipped"; exit_code: number | null; reason: string | null; stdout_bytes: number; stderr_bytes: number; truncated: boolean }
+interface FleetRow { alias: string; plan?: FleetPlan; done?: FleetDone; chunks: FleetChunk[]; retained: number; discardedSeq: number; total: number; truncated: boolean }
+interface FleetRun { id: string; rows: Map<string, FleetRow>; unlisten: UnlistenFn[]; pending: boolean; invoked: boolean; complete: boolean; stopIntent: boolean; stopping: boolean; stopPromise: Promise<void> | null; summary: FleetSummary | null }
+interface FleetView { id: number; el: HTMLElement; busy: boolean; closing: boolean; disposed: boolean; fileVersion: number; file: { name: string; size: number; text: string } | null; selected: string | null; run: FleetRun | null }
+let fleetView: FleetView | null = null;
+// SDD §12.3/12.6: UTF-8 request and combined per-host retained output limits.
+const FLEET_TEXT_MAX = 2097152;
+const FLEET_RETAIN = 65536;
+const fleetEncoder = new TextEncoder();
+const fleetBytes = (text: string) => fleetEncoder.encode(text).length;
+const fleetRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+const fleetNat = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const fleetExit = (v: unknown): v is number | null => v === null || (typeof v === "number" && Number.isInteger(v) && v >= -2147483648 && v <= 2147483647);
+const fleetReason = (v: unknown): v is string | null => v === null || typeof v === "string";
+function fleetSummary(v: unknown, run: FleetRun): v is FleetSummary {
+  return fleetRecord(v) && v.run_id === run.id && [v.ok,v.fail,v.timeout,v.skipped,v.elapsed_ms].every(fleetNat)
+    && Number(v.ok)+Number(v.fail)+Number(v.timeout)+Number(v.skipped) === run.rows.size && fleetExit(v.min_exit) && fleetExit(v.max_exit);
+}
+function fleetChunk(v: unknown): v is FleetChunk {
+  return fleetRecord(v) && typeof v.alias === "string" && fleetNat(v.seq) && v.seq > 0 && v.seq <= 4294967295
+    && (v.stream === "stdout" || v.stream === "stderr") && typeof v.bytes === "string" && fleetNat(v.total_bytes) && typeof v.truncated === "boolean";
+}
+function fleetDone(v: unknown): v is FleetDone {
+  return fleetRecord(v) && typeof v.alias === "string" && typeof v.status === "string" && ["ok","fail","timeout","skipped"].includes(v.status)
+    && fleetExit(v.exit_code) && fleetReason(v.reason) && fleetNat(v.stdout_bytes) && fleetNat(v.stderr_bytes) && typeof v.truncated === "boolean";
+}
+function fleetResponse(v: unknown, run: FleetRun): v is FleetStartResponse {
+  if (!fleetRecord(v) || v.run_id !== run.id || !Array.isArray(v.hosts) || v.hosts.length !== run.rows.size || typeof v.finished !== "boolean") return false;
+  const aliases = [...run.rows.keys()];
+  if (!v.hosts.every((h: unknown, i: number) => fleetRecord(h) && h.alias === aliases[i] && typeof h.eligible === "boolean"
+    && h.status === (h.eligible ? "queued" : "skipped") && fleetReason(h.reason))) return false;
+  return v.finished ? v.hosts.every((h: FleetPlan) => !h.eligible) && fleetSummary(v.summary, run) : v.summary === null && v.hosts.some((h: FleetPlan) => h.eligible);
+}
+function fleetKnownSkip(h: HostDto): string | null {
+  if (h.name.startsWith("-") || /[\r\n]/.test(h.name)) return "unsafe alias";
+  if (/[*?]/.test(h.name)) return "wildcard pattern";
+  return h.auth_method === "password" || h.has_password || h.options.some(([k]) => k.toLowerCase() === "password") ? "password host (not supported in v1)" : null;
+}
+function fleetClone(id: string): HTMLElement {
+  return ($(id) as HTMLTemplateElement).content.firstElementChild!.cloneNode(true) as HTMLElement;
+}
+function fleetError(view: FleetView, text: string) {
+  const el = view.el.querySelector<HTMLElement>(".fleet-error")!;
+  el.textContent = text; el.hidden = !text;
+}
+function fleetCleanup(run: FleetRun) {
+  run.unlisten.splice(0).forEach(unlisten => { try { unlisten(); } catch { /* already detached */ } });
+}
+function fleetKeep(row: FleetRow, chunk: FleetChunk) {
+  row.total = Math.max(row.total, chunk.total_bytes);
+  row.truncated ||= chunk.truncated;
+  if (chunk.seq <= row.discardedSeq || row.chunks.some(c => c.seq === chunk.seq)) return;
+  row.chunks.push({ ...chunk });
+  row.chunks.sort((a,b) => a.seq-b.seq);
+  row.retained += fleetBytes(chunk.bytes);
+  // ponytail: cap metadata at 512 retained chunks; sparse chunks discard oldest output too.
+  while (row.chunks.length > 512 || row.retained > FLEET_RETAIN) {
+    const first = row.chunks[0];
+    const size = fleetBytes(first.bytes);
+    const excess = row.retained-FLEET_RETAIN;
+    row.truncated = true;
+    if (row.chunks.length > 512 || size <= excess) {
+      row.retained -= size; row.discardedSeq = first.seq; row.chunks.shift();
+    } else {
+      let removed = 0, units = 0;
+      for (const point of first.bytes) { if (removed >= excess) break; removed += fleetBytes(point); units += point.length; }
+      first.bytes = first.bytes.slice(units); row.retained -= removed;
+      break;
+    }
+  }
+}
+function fleetSetup(view: FleetView, expanded: boolean) {
+  view.el.querySelector<HTMLElement>(".fleet-setup")!.hidden = !expanded;
+  const toggle = view.el.querySelector<HTMLButtonElement>(".fleet-setup-toggle")!;
+  toggle.setAttribute("aria-expanded", String(expanded));
+  toggle.textContent = expanded ? "Hide setup" : "Show setup";
+}
+function fleetPaint(view: FleetView) {
+  if (view.disposed) return;
+  const run = view.run;
+  const locked = view.busy || !!run && !run.complete;
+  view.el.querySelectorAll<HTMLFieldSetElement>("fieldset").forEach(el => { el.disabled = locked; });
+  view.el.querySelector<HTMLButtonElement>(".fleet-start")!.disabled = locked;
+  view.el.querySelector<HTMLButtonElement>(".fleet-stop")!.disabled = !run || run.complete || !run.invoked || run.stopping;
+  view.el.querySelector(".fleet-phase")!.textContent = view.busy && !run ? "Reviewing" : !run ? "Ready" : run.complete ? (run.summary ? "Finished" : "Not started") : run.stopIntent ? "Stopping; awaiting results" : run.pending ? "Preparing / starting" : "Awaiting results";
+  const tbody = view.el.querySelector("tbody")!;
+  tbody.replaceChildren();
+  if (!run) return;
+  const summary = run.summary;
+  const doneCount = [...run.rows.values()].filter(r => r.done || r.plan?.status === "skipped").length;
+  view.el.querySelector(".fleet-summary")!.textContent = summary
+    ? `${summary.ok} ok · ${summary.fail} fail · ${summary.timeout} timeout · ${summary.skipped} skipped · ${summary.elapsed_ms} ms total${summary.min_exit === null ? "" : ` · nonzero exit range ${summary.min_exit}…${summary.max_exit}`}`
+    : `${doneCount}/${run.rows.size} terminal results${run.complete ? "; start failed" : "; awaiting backend summary"}`;
+  for (const row of run.rows.values()) {
+    const el = fleetClone("#fleet-result-template");
+    const button = el.querySelector<HTMLButtonElement>("button")!;
+    button.textContent = row.alias;
+    button.setAttribute("aria-pressed", String(view.selected === row.alias));
+    button.addEventListener("click", () => { view.selected = row.alias; fleetPaint(view); view.el.querySelector<HTMLElement>(".fleet-output")!.focus(); });
+    const status = row.done?.status ?? row.plan?.status ?? "awaiting plan";
+    const reason = row.done?.reason ?? row.plan?.reason;
+    el.querySelector(".fleet-host-status")!.textContent = `${status === "queued" ? (row.total ? "Output received; awaiting result" : "Queued / awaiting result") : status}${reason ? `: ${reason}` : ""}${row.truncated ? " · truncated" : ""}`;
+    el.querySelector(".fleet-exit")!.textContent = row.done?.exit_code == null ? "—" : String(row.done.exit_code);
+    el.querySelector(".fleet-preview")!.textContent = row.chunks.map(c => c.bytes).join("").slice(-180);
+    tbody.appendChild(el);
+  }
+  const row = run.rows.get(view.selected ?? "");
+  if (!row) return;
+  view.el.querySelector(".fleet-output-title")!.textContent = `Output: ${row.alias}`;
+  view.el.querySelector(".fleet-byte-note")!.textContent = `${row.retained} UTF-8 bytes retained${row.done ? ` · stdout ${row.done.stdout_bytes} / stderr ${row.done.stderr_bytes} raw bytes` : ` · ${row.total} raw bytes observed`}${row.truncated ? " · older output discarded / truncated" : ""}`;
+  const output = view.el.querySelector(".fleet-output")!;
+  output.replaceChildren();
+  for (const chunk of row.chunks) {
+    const span = document.createElement("span"); span.dataset.stream = chunk.stream; span.textContent = chunk.bytes; output.appendChild(span);
+  }
+  const stderr = row.chunks.filter(c => c.stream === "stderr").map(c => c.bytes).join("");
+  view.el.querySelector(".fleet-hint")!.textContent = row.done?.exit_code === 127 ? "Exit 127: check that bash and the requested command exist on the target."
+    : row.done?.exit_code === 255 && stderr.includes("Host key verification failed") ? "SSH host-key verification failed. Verify the host key outside Fleet; no key is accepted here."
+    : row.done?.exit_code === 255 ? "Exit 255 can mean SSH connection/authentication failure or a remote exit. Inspect stderr." : "";
+}
+function fleetFinish(view: FleetView, run: FleetRun, summary: FleetSummary) {
+  if (view.run !== run || run.complete) return;
+  run.summary = summary; run.complete = true; view.busy = false;
+  fleetCleanup(run); fleetPaint(view);
+  if (view.closing && run.stopIntent) void closeTab(view.id);
+}
+async function fleetStop(view: FleetView) {
+  const run = view.run;
+  if (!run || run.complete) return;
+  run.stopIntent = true;
+  if (run.pending) { fleetPaint(view); return; }
+  if (run.stopPromise) await run.stopPromise;
+  if (run.complete) return;
+  run.stopping = true; fleetPaint(view);
+  run.stopPromise = (async () => {
+    try { await invoke("fleet_stop", { runId: run.id }); }
+    catch (e) { view.closing = false; fleetError(view, `Stop failed: ${msg(e)}. Run remains active; retry Stop.`); }
+    finally { run.stopping = false; run.stopPromise = null; fleetPaint(view); }
+  })();
+  await run.stopPromise;
+}
+async function fleetStart(view: FleetView) {
+  if (view.busy || view.run && !view.run.complete) return;
+  view.busy = true; fleetError(view, ""); fleetPaint(view);
+  const field = <T extends HTMLElement>(sel: string) => view.el.querySelector<T>(sel)!;
+  const file = view.file;
+  const text = file?.text ?? field<HTMLTextAreaElement>(".fleet-text").value;
+  const mode = field<HTMLSelectElement>(".fleet-mode").value as "command" | "script";
+  const aliases = [...view.el.querySelectorAll<HTMLInputElement>(".fleet-picker input:checked")].map(input => input.value);
+  const timeout_secs = Number(field<HTMLInputElement>(".fleet-timeout").value);
+  const concurrency = Number(field<HTMLInputElement>(".fleet-concurrency").value);
+  let problem = !aliases.length ? "Select at least one host." : !text.trim() ? "Enter a command or script." : fleetBytes(text) > FLEET_TEXT_MAX ? "Input exceeds 2,097,152 UTF-8 bytes."
+    : !Number.isInteger(timeout_secs) || timeout_secs < 5 || timeout_secs > 600 ? "Timeout must be an integer from 5 to 600." : !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 20 ? "Concurrency must be an integer from 1 to 20." : "";
+  if (problem) { view.busy = false; fleetError(view, problem); fleetPaint(view); return; }
+  const selected = aliases.map(alias => hosts.find(h => h.name === alias)).filter((h): h is HostDto => !!h);
+  const skips = selected.map(h => ({ alias: h.name, reason: fleetKnownSkip(h) })).filter(h => h.reason);
+  const script = mode === "script" || text.includes("\n");
+  const warnings = [/(\s|^)sudo(\s|$)/.test(text) ? "Warning: input contains sudo; Fleet cannot answer password prompts." : "", selected.some(h => h.options.some(([k,v]) => k.toLowerCase() === "forwardagent" && v.toLowerCase() === "yes")) ? "Warning: selected host DTO contains ForwardAgent yes. Effective OpenSSH Include/Match settings are not evaluated here." : ""].filter(Boolean);
+  const confirmation = `${aliases.length} selected hosts:\n${aliases.join("\n")}\n\n${script ? "Script via bash -s" : "Command"}${file ? ` · ${file.name} (${file.size} bytes)` : ""}:\n${text}\n\nTimeout: ${timeout_secs}s per host. Concurrency: ${concurrency}.\nKnown skips: ${skips.length}${skips.length ? `\n${skips.map(h => `${h.alias}: ${h.reason}`).join("\n")}` : ""}\nBackend rechecks eligibility against current config.\n${warnings.join("\n")}\nStop/timeout stop local SSH; remote processes may continue.`;
+  if (await dialog("Confirm Fleet Run", confirmation, [{label:"Cancel",id:"cancel"},{label:"Run",id:"run",style:"primary"}], "cancel") !== "run" || view.disposed) {
+    view.busy = false; fleetPaint(view); return;
+  }
+  const run: FleetRun = { id:crypto.randomUUID(), rows:new Map(aliases.map(alias => [alias,{alias,chunks:[],retained:0,discardedSeq:0,total:0,truncated:false}])), unlisten:[], pending:true, invoked:false, complete:false, stopIntent:false, stopping:false, stopPromise:null, summary:null };
+  view.run = run; view.selected = aliases[0];
+  const context = field<HTMLElement>(".fleet-run-context");
+  context.hidden = false;
+  const targets = field<HTMLElement>(".fleet-run-targets");
+  targets.textContent = `Targets: ${aliases.join(", ")}`; targets.title = targets.textContent;
+  const command = field<HTMLElement>(".fleet-run-command");
+  command.textContent = `${script ? "Script via bash -s" : "Command"}${file ? ` · ${file.name} (${file.size} bytes)` : ""}: ${text}`;
+  command.title = command.textContent;
+  field<HTMLButtonElement>(".fleet-setup-toggle").hidden = false;
+  fleetSetup(view, false); fleetPaint(view);
+  field<HTMLButtonElement>(".fleet-setup-toggle").focus();
+  view.el.scrollTop = 0;
+  const current = () => !view.disposed && view.run === run && !run.complete;
+  const invalid = () => fleetError(view, "Invalid Fleet payload ignored. Awaiting valid backend results; Stop remains available.");
+  try {
+    const register = async (topic: string, handler: (payload: unknown) => void) => {
+      const unlisten = await listen<unknown>(`fleet://${topic}/${run.id}`, ev => { if (current()) handler(ev.payload); });
+      if (!current()) unlisten(); else run.unlisten.push(unlisten);
+    };
+    await register("output", payload => {
+      if (!fleetChunk(payload) || !run.rows.has(payload.alias)) { invalid(); return; }
+      fleetKeep(run.rows.get(payload.alias)!, payload); fleetPaint(view);
+    });
+    await register("host", payload => {
+      if (!fleetDone(payload) || !run.rows.has(payload.alias)) { invalid(); return; }
+      const row = run.rows.get(payload.alias)!;
+      if (!row.done) row.done = {...payload};
+      row.total = Math.max(row.total, payload.stdout_bytes+payload.stderr_bytes);
+      row.truncated ||= payload.truncated;
+      fleetPaint(view);
+    });
+    await register("summary", payload => {
+      if (!fleetSummary(payload, run)) { invalid(); return; }
+      // Summary can precede the start response; defer finalization until plan merge.
+      run.summary = {...payload};
+      if (!run.pending) fleetFinish(view, run, payload);
+      else fleetPaint(view);
+    });
+    if (!current()) { fleetCleanup(run); return; }
+    run.invoked = true; fleetPaint(view);
+    const response: unknown = await invoke("fleet_start", { req:{run_id:run.id,mode,text,aliases,timeout_secs,concurrency} });
+    run.pending = false;
+    if (!fleetResponse(response, run)) {
+      fleetError(view, run.summary ? "Invalid Fleet start response. Showing valid backend summary. No automatic retry." : "Invalid Fleet start response. Execution state unknown; use Stop. No automatic retry.");
+      if (run.summary) fleetFinish(view, run, run.summary);
+      else { view.busy = false; fleetPaint(view); if (run.stopIntent) await fleetStop(view); }
+      return;
+    }
+    for (const plan of response.hosts) run.rows.get(plan.alias)!.plan = {...plan};
+    if (response.finished) fleetFinish(view, run, response.summary!);
+    else if (run.stopIntent) {
+      await fleetStop(view);
+      if (run.summary) fleetFinish(view, run, run.summary);
+      else { view.busy = false; fleetPaint(view); }
+    } else if (run.summary) fleetFinish(view, run, run.summary);
+    else { view.busy = false; fleetPaint(view); if (run.stopIntent) await fleetStop(view); }
+  } catch (e) {
+    run.pending = false; run.complete = true; view.busy = false; view.closing = false; fleetCleanup(run);
+    const messages: Record<string,string> = {"fleet:already-running":"Another Fleet run is still active. Wait, then review again.","fleet:empty-selection":"No targets selected.","fleet:empty-input":"Command or script is empty.","fleet:text-too-large":"Input exceeds 2,097,152 UTF-8 bytes.","fleet:bad-timeout":"Timeout must be 5 to 600 seconds.","fleet:bad-concurrency":"Concurrency must be 1 to 20.","fleet:ssh-missing":"OpenSSH ssh is missing. Install it, then review again.","fleet:config-unreadable":"SSH config cannot be read. Fix access before retrying."};
+    problem = msg(e); fleetError(view, messages[problem] ?? `Fleet did not start: ${problem}`); fleetPaint(view);
+  }
+}
+function openFleet() {
+  if (fleetView) { activateTab(fleetView.id); fleetView.el.querySelector<HTMLElement>(".fleet-start")!.focus(); return; }
+  const id = nextTab++;
+  const el = fleetClone("#fleet-panel-template"); el.dataset.tab = String(id);
+  const tab = fleetClone("#fleet-tab-template"); tab.dataset.tab = String(id); tab.dataset.kind = "fleet";
+  const view: FleetView = {id,el,busy:false,closing:false,disposed:false,fileVersion:0,file:null,selected:null,run:null}; fleetView = view;
+  const picker = el.querySelector(".fleet-picker")!;
+  const unique = [...new Map(hosts.filter(h => !/[*?]/.test(h.name)).map(h => [h.name,h])).values()];
+  for (const h of unique) {
+    const row = fleetClone("#fleet-target-template"); const input = row.querySelector("input")!;
+    input.value = h.name; input.disabled = h.name.startsWith("-") || /[\r\n]/.test(h.name);
+    row.querySelector(".fleet-alias")!.textContent = h.name;
+    row.querySelector(".fleet-address")!.textContent = `${h.user ? `${h.user}@` : ""}${h.host_name || h.name}`;
+    row.querySelector(".fleet-eligibility")!.textContent = fleetKnownSkip(h) ?? "Key / agent; backend verifies";
+    picker.appendChild(row);
+  }
+  if (!unique.length) picker.textContent = "No explicit hosts loaded. Add hosts or reload config, then reopen Fleet.";
+  el.querySelector(".fleet-select-all")!.addEventListener("change", ev => {
+    picker.querySelectorAll<HTMLInputElement>("input:not(:disabled)").forEach(input => { input.checked = (ev.target as HTMLInputElement).checked; });
+  });
+  const setup = el.querySelector<HTMLElement>(".fleet-setup")!;
+  setup.id = `fleet-setup-${id}`;
+  el.querySelector(".fleet-setup-toggle")!.setAttribute("aria-controls", setup.id);
+  el.querySelector(".fleet-setup-toggle")!.addEventListener("click", () => { fleetSetup(view, setup.hidden === true); });
+  el.querySelector(".fleet-start")!.addEventListener("click", () => { void fleetStart(view); });
+  el.querySelector(".fleet-stop")!.addEventListener("click", () => { void fleetStop(view); });
+  el.querySelector(".fleet-text")!.addEventListener("input", () => { view.file = null; view.fileVersion++; el.querySelector(".fleet-file-note")!.textContent = ""; });
+  el.querySelector(".fleet-file")!.addEventListener("change", async ev => {
+    const input = ev.target as HTMLInputElement, file = input.files?.[0], version = ++view.fileVersion;
+    if (!file) return;
+    try {
+      if (file.size > FLEET_TEXT_MAX) throw new Error("Script exceeds 2,097,152 bytes.");
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const text = new TextDecoder("utf-8", {fatal:true,ignoreBOM:true}).decode(bytes);
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(text)) throw new Error("Binary script refused.");
+      if (view.disposed || version !== view.fileVersion || view.busy || view.run && !view.run.complete) return;
+      (el.querySelector(".fleet-text") as HTMLTextAreaElement).value = text;
+      (el.querySelector(".fleet-mode") as HTMLSelectElement).value = "script";
+      view.file = {name:file.name,size:file.size,text}; el.querySelector(".fleet-file-note")!.textContent = `${file.name} · ${file.size} bytes`; fleetError(view, "");
+    } catch (e) { if (!view.disposed && version === view.fileVersion) fleetError(view, `Script not loaded: ${msg(e)}`); }
+    finally { input.value = ""; }
+  });
+  tab.addEventListener("click", ev => { if ((ev.target as HTMLElement).closest("button")) void closeTab(id); else activateTab(id); });
+  tab.addEventListener("keydown", ev => {
+    if ((ev.target as HTMLElement).closest("button")) return;
+    if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); activateTab(id); }
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      ev.preventDefault(); const tabs = [...document.querySelectorAll<HTMLElement>(".tab")]; const index = tabs.indexOf(tab);
+      const next = tabs[(index+(ev.key === "ArrowRight" ? 1 : tabs.length-1))%tabs.length]; next.focus(); activateTab(Number(next.dataset.tab));
+    }
+  });
+  $("#tab-split-zone").before(tab); $("#panels").appendChild(el); activateTab(id);
+  el.querySelector<HTMLElement>(".fleet-start")!.focus();
+}
+window.addEventListener("beforeunload", () => {
+  const run = fleetView?.run;
+  if (run && !run.complete && run.invoked) void invoke("fleet_stop", {runId:run.id}).catch(() => {});
+});
 
 // ---------- terminals ----------
 // xterm theme per preset, built from theme-palettes.json (SSOT, WCAG-gated by
@@ -4534,8 +4809,9 @@ const THEME_TERMINAL = Object.fromEntries(
 async function splitTerminal(targetTabId: number, sourceTabId: number) {
   if (binaryBlocked("ssh")) return;
   const srcSession = sessions.get(sourceTabId);
+  const targetSession = sessions.get(targetTabId);
   const panel = document.querySelector<HTMLElement>(`.panel[data-tab="${targetTabId}"]`);
-  if (!srcSession || !panel || panel.classList.contains("split")) return;
+  if (!srcSession || !targetSession || !panel || panel.classList.contains("split")) return;
   panel.classList.add("split");
 
   // Arus split layout (§4.3): flex row .term-split — sisi lama, divider 4px,
@@ -4555,6 +4831,16 @@ async function splitTerminal(targetTabId: number, sourceTabId: number) {
   divider.title = "Tarik untuk resize · double-click reset 50/50";
   termSplit.append(leftSide, divider, rightSide);
   while (panel.firstChild) leftSide.appendChild(panel.firstChild); // host_el + banner pindah
+  const labelPane = (side: HTMLElement, session: Session) => {
+    const label = document.createElement("div");
+    label.className = "term-pane-label";
+    label.textContent = session.local ? "Local shell" : session.host;
+    label.title = label.textContent;
+    side.setAttribute("role", "group");
+    side.setAttribute("aria-label", label.textContent);
+    side.prepend(label);
+  };
+  labelPane(leftSide, targetSession);
   panel.appendChild(termSplit);
 
   const setSplitFocus = (side: HTMLElement) => {
@@ -4655,6 +4941,11 @@ async function splitTerminal(targetTabId: number, sourceTabId: number) {
   const split_session: Session = { id: targetTabId, ptyId: null, host, term, fit, banner, unlisten: [] };
   split_session.unlisten.push(() => splitAbort.abort()); // drop window drag listeners (SEC LOW t_fb1d18d6)
   splitSessions.set(targetTabId, split_session);
+  labelPane(rightSide, split_session);
+  leftSide.addEventListener("focusin", () => setSplitFocus(leftSide));
+  rightSide.addEventListener("focusin", () => setSplitFocus(rightSide));
+  targetSession.fit.fit();
+  if (targetSession.ptyId != null) invoke("pty_resize", { id: targetSession.ptyId, cols: targetSession.term.cols, rows: targetSession.term.rows });
   updateStatusBar();
   term.onData((data) => {
     if (split_session.ptyId != null) invoke("pty_write", { id: split_session.ptyId, data });
@@ -4746,6 +5037,7 @@ async function startPty(session: Session) {
       : await invoke<number>("pty_spawn", { host: session.host, cols, rows });
     session.ptyId = ptyId;
     refreshHostDots();
+    updateStatusBar();
 
     const u1 = await listen<string>(`pty://output/${ptyId}`, (ev) => {
       session.banner?.remove();
@@ -4756,6 +5048,7 @@ async function startPty(session: Session) {
       session.ptyId = null;
       if (sessions.get(session.id) === session) markTabDead(session.id, true); // split sides share the tab
       refreshHostDots();
+      updateStatusBar();
     });
     session.unlisten.push(u1, u2);
   } catch (e) {
@@ -4797,6 +5090,24 @@ function activateTab(tabId: number) {
 }
 
 async function closeTab(tabId: number) {
+    if (fleetView?.id === tabId) {
+    const view = fleetView, run = view.run;
+    if (run && !run.complete) {
+      if (view.closing) return;
+      view.closing = true;
+      const choice = await dialog("Stop Fleet before closing?", "Stop local SSH and wait for backend summary before closing. Remote processes may continue. Cancel keeps this run and its output open.", [{label:"Cancel",id:"cancel"},{label:"Stop and close",id:"stop",style:"danger"}], "cancel");
+      if (choice !== "stop") { view.closing = false; return; }
+      if (!run.invoked) { run.complete = true; view.busy = false; fleetCleanup(run); }
+      else if (!run.complete) { await fleetStop(view); return; }
+    }
+    view.disposed = true; view.fileVersion++;
+    if (run) fleetCleanup(run);
+    fleetView = null;
+    document.querySelector(`.tab[data-tab="${tabId}"]`)?.remove();
+    view.el.remove();
+    if (activeTab === tabId) { const ids = openTabIds(); activeTab = null; if (ids.length) activateTab(ids[ids.length-1]); }
+    updateStatusBar(); $("#rail-tools").focus(); return;
+  }
   const sp = splitSessions.get(tabId);
   if (sp) {
     if (sp.ptyId != null) await invoke("pty_kill", { id: sp.ptyId }).catch(() => {});
@@ -4845,7 +5156,7 @@ async function closeTab(tabId: number) {
   refreshHostDots();
   updateStatusBar();
   if (activeTab === tabId) {
-    const remaining = [...sessions.keys(), ...editorSessions.keys(), ...sftpSessions.keys()];
+    const remaining = openTabIds();
     if (remaining.length) activateTab(remaining[remaining.length - 1]);
     else activeTab = null;
   }
@@ -4881,7 +5192,13 @@ window.addEventListener("DOMContentLoaded", () => {
   divider.setAttribute("aria-label", "Resize section panel");
   sectionPanel.after(divider);
   const saved = localStorage.getItem("sb-width");
-  if (saved) sectionPanel.style.width = Math.min(504, Math.max(160, parseInt(saved, 10))) + "px";
+  let panelWidth = saved?.trim() && Number.isFinite(Number(saved)) ? Number(saved) : 202;
+  const applyPanelWidth = () => {
+    const total = Math.max(250, Math.min(552, window.innerWidth - 360, panelWidth + 48));
+    sectionPanel.style.width = `${total - 48}px`;
+  };
+  applyPanelWidth();
+  window.addEventListener("resize", applyPanelWidth);
   let dragging = false;
   divider.addEventListener("mousedown", (e) => {
     dragging = true;
@@ -4890,15 +5207,15 @@ window.addEventListener("DOMContentLoaded", () => {
   });
   window.addEventListener("mousemove", (e) => {
     if (!dragging) return;
-    const w = Math.min(504, Math.max(160, e.clientX - 56));
-    sectionPanel.style.width = w + "px";
+    panelWidth = e.clientX - 48;
+    applyPanelWidth();
   });
   window.addEventListener("mouseup", () => {
     if (!dragging) return;
     dragging = false;
     divider.classList.remove("dragging");
-    const w = parseInt(sectionPanel.style.width, 10);
-    if (w) localStorage.setItem("sb-width", String(w));
+    panelWidth = Number.parseFloat(sectionPanel.style.width);
+    localStorage.setItem("sb-width", String(panelWidth));
     setTimeout(fitActiveSessions, 0);
   });
 
@@ -4909,12 +5226,46 @@ window.addEventListener("DOMContentLoaded", () => {
   initSettings();
   initAiAssistant();
   initSnippets();
+  const tools = $("#shell-tools");
+  const toolsTrigger = $("#rail-tools");
+  const closeTools = (restore = false) => {
+    tools.hidden = true;
+    toolsTrigger.setAttribute("aria-expanded", "false");
+    if (restore) toolsTrigger.focus();
+  };
+  toolsTrigger.addEventListener("click", () => {
+    if (!tools.hidden) { closeTools(true); return; }
+    setGooglePopover(false);
+    tools.hidden = false;
+    toolsTrigger.setAttribute("aria-expanded", "true");
+    positionShellPopover(tools, toolsTrigger);
+    $("#tool-snippets").focus();
+  });
+  tools.addEventListener("keydown", ev => {
+    if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closeTools(true); }
+    if (ev.key === "Tab") cycleFocusWithin(tools, ev);
+  });
+  document.addEventListener("click", ev => {
+    if (!tools.hidden && !tools.contains(ev.target as Node) && !toolsTrigger.contains(ev.target as Node)) closeTools();
+  });
+  window.addEventListener("resize", () => {
+    if (!tools.hidden) positionShellPopover(tools, toolsTrigger);
+    if (!$("#signin-popover").hidden) positionShellPopover($("#signin-popover"), $("#user-chip"));
+  });
+  for (const [tool, action] of [["#tool-snippets", "#mode-snippets"], ["#tool-ai", "#mode-ai"], ["#tool-settings", "#acct-settings-btn"]]) {
+    $(tool).addEventListener("click", () => { closeTools(true); $(action).click(); });
+  }
+  $("#tool-fleet").addEventListener("click", () => { closeTools(); openFleet(); });
+  $("#empty-add").addEventListener("click", () => openEditor(null));
+  $("#empty-raw").addEventListener("click", openRaw);
+  $("#empty-local").addEventListener("click", () => { void openTerminal("local", { local: true }); });
   ($("#host-search") as HTMLInputElement).addEventListener("input", renderHostList);
   selectSection("host", false);
   window.addEventListener("keydown", (ev) => {
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k"
-      && overlayStack.length === 0 && $("#signin-popover").hidden && activeSection === "host") {
+      && overlayStack.length === 0 && $("#signin-popover").hidden && tools.hidden && activeSection === "host") {
       ev.preventDefault();
+      if (panelCollapsed) setPanelCollapsed(false);
       const s = $("#host-search") as HTMLInputElement;
       s.focus();
       s.select();
@@ -4939,13 +5290,12 @@ window.addEventListener("DOMContentLoaded", () => {
       document.querySelector<HTMLElement>(".host-item")?.focus();
     }
   });
-  setPanelCollapsed = (c: boolean) => {
+  setPanelCollapsed = (c: boolean, persist = true) => {
     panelCollapsed = c;
-    // Collapsing hides rail + panel (ADR-NAV-3 Rev. 2): if focus was inside
-    // them it would drop to BODY, so hand it to the visible toggle first.
+    // Move focus out of panel before hiding it; rail stays visible.
     if (c) {
       const a = document.activeElement as HTMLElement | null;
-      if (a && (a.closest("#nav-rail") || a.closest("#section-panel"))) {
+      if (a?.closest("#section-panel")) {
         $("#panel-toggle").focus();
       }
     }
@@ -4955,18 +5305,19 @@ window.addEventListener("DOMContentLoaded", () => {
     const toggle = $("#panel-toggle");
     toggle.setAttribute("aria-expanded", String(!c));
     toggle.title = c ? "Expand sidebar" : "Collapse sidebar";
+    toggle.setAttribute("aria-label", toggle.title);
     syncRailExpanded();
-    try { localStorage.setItem("hosterm.panel-collapsed", c ? "1" : ""); } catch { /* private mode */ }
+    if (persist) {
+      try { localStorage.setItem("hosterm.panel-collapsed", c ? "1" : ""); } catch { /* private mode */ }
+    }
     setTimeout(fitActiveSessions, 0);
   };
-  // Default collapsed: a fresh profile gets the whole sidebar hidden (rail + panel)
-  // so the terminal is full width; the persisted flag only overrides when the user chose else.
+  // Only explicit '1' collapses; startup preserves saved bytes.
   const storedPanel = localStorage.getItem("hosterm.panel-collapsed");
-  const initialPanelCollapsed = storedPanel === null ? true : storedPanel === "1";
-  setPanelCollapsed(initialPanelCollapsed);
+  setPanelCollapsed(storedPanel === "1", false);
   $("#panel-toggle").addEventListener("click", () => setPanelCollapsed(!panelCollapsed));
   const narrowPanel = window.matchMedia("(max-width: 520px)");
-  const collapseForNarrowWindow = () => { if (narrowPanel.matches) setPanelCollapsed(true); };
+  const collapseForNarrowWindow = () => { if (narrowPanel.matches) setPanelCollapsed(true, false); };
   narrowPanel.addEventListener("change", collapseForNarrowWindow);
   collapseForNarrowWindow();
   $("#m-cancel").addEventListener("click", cancelEditor);

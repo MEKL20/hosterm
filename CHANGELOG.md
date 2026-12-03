@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Windows releases are currently **unsigned** (Authenticode signing postponed —
 see [docs/STATE.md](docs/STATE.md)), so SmartScreen may warn on first run.
 
+## [0.19.0] - 2026-12-03
+
+### Added
+- The v3 workspace shell adds Hosts, Keys, Ansible, Snippets, Fleet Run, and Assistant views, with a first-run empty state.
+- Fleet Run includes confirmation, live output, host results, and stop handling.
+
+### Changed
+- The Dusk palette and layout now follow the v3 design, with responsive navigation, host and session status, and persistent split-pane labels.
+- SFTP, Settings, and approval views now fit the new shell while retaining their existing actions.
+
+### Fixed
+- Host footer controls keep the full "Raw config" and "Local" labels visible at the minimum window size.
+
+### Not tested in this release
+- Native Windows and WebView2 behavior, live SSH/SFTP sessions, Google OAuth sign-in, Drive backup and restore, and OS keyring credential storage were not tested.
+
+### Known limitation
+- Windows installers are unsigned. SmartScreen may show an "unknown publisher" warning on first run.
+
 ## [0.18.0] - 2026-11-22
 
 ### Added
